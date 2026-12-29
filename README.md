@@ -3,7 +3,9 @@
 A free, open-source SVG editor written in Rust, with a dark, panel-based interface and a GPU canvas. MIT license.
 
 ![Vezeria with the demo document open](assets/screenshot.png)
+
 https://github.com/user-attachments/assets/9efa055c-131b-4a06-b125-8eddacdf6d23
+
 > **Alpha, version 0.1.** Keep a copy of your originals: `Ctrl+S` overwrites the open file.
 
 - [Download](#download)
