@@ -1,0 +1,1328 @@
+//! Pannelli laterali e inferiori.
+use crate::i18n::{tr, trf};
+use crate::app::*;
+use crate::color;
+use crate::constraints::{self, CKind, Constraint, PRef};
+use crate::icons::{self, Tool};
+use crate::model::*;
+use crate::nodes::{self, GNode, GOp};
+use crate::ops::{self, Al};
+use crate::sheet::{self, Bind, Prop};
+use crate::vcs::{self, Change};
+use egui::{pos2, vec2, Align2, Color32, FontId, RichText, Sense, Stroke as Line, StrokeKind, Ui};
+use kurbo::{Affine, Point, Rect, Vec2};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Bottom {
+    Graph,
+    Sheet,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Hsv,
+    Rgb,
+    Cmyk,
+    Spot,
+}
+pub struct Panels {
+    pub bottom: Option<Bottom>,
+    /// voce dell'aspetto scelta; None = quella in cima
+    pub item: Option<usize>,
+    /// punto di colore scelto dentro un gradiente
+    pub stop: usize,
+    pub width_base: Option<Doc>,
+    mode: Mode,
+    pub tab1: u8,
+    tab2: u8,
+    tab3: u8,
+    right: bool,
+    spot: String,
+    rename: Option<(Id, String)>,
+    drag: Option<Id>,
+    closed: std::collections::HashSet<Id>,
+    msg: String,
+    branch: String,
+    conflicts: Vec<String>,
+    dist: f64,
+    font: String,
+    cell: Option<String>,
+    /// cella che riceve il fuoco al fotogramma successivo
+    next: Option<(usize, usize)>,
+    prop: Prop,
+    expr: String,
+    gpan: egui::Vec2,
+    wire: Option<(Id, bool)>,
+    gsel: Option<Id>,
+    optical: bool,
+    to_board: bool,
+}
+impl Default for Panels {
+    fn default() -> Self {
+        Panels {
+            bottom: None, item: None, stop: 0, width_base: None, mode: Mode::Hsv, tab1: 0, tab2: 0, tab3: 0, right: true, spot: tr("ui.spot_name_sample").into(),
+            rename: None, drag: None, closed: Default::default(), msg: String::new(), branch: String::new(), conflicts: vec![], dist: 50.,
+            font: String::new(), cell: None, next: None, prop: Prop::W, expr: String::new(), gpan: egui::Vec2::ZERO, wire: None, gsel: None, optical: false, to_board: false,
+        }
+    }
+}
+impl Panels {
+    pub fn color_mode(&mut self, cmyk: bool) {
+        self.mode = if cmyk { Mode::Cmyk } else { Mode::Hsv };
+    }
+    pub fn window_menu(&mut self, ui: &mut Ui) {
+        ui.checkbox(&mut self.right, tr("ui.side_panels"));
+        let mut g = self.bottom == Some(Bottom::Graph);
+        let mut s = self.bottom == Some(Bottom::Sheet);
+        if ui.checkbox(&mut g, tr("ui.procedural_nodes")).changed() { self.bottom = g.then_some(Bottom::Graph) }
+        if ui.checkbox(&mut s, tr("ui.spreadsheet")).changed() { self.bottom = s.then_some(Bottom::Sheet) }
+        ui.separator();
+        for (n, a, b) in [(tr("ui.color"), 1, 0), (tr("ui.swatches"), 1, 1), (tr("ui.gradient"), 1, 2), (tr("ui.properties"), 2, 0), (tr("ui.appearance"), 2, 1), (tr("ui.effects"), 2, 2), (tr("ui.constraints"), 2, 3), (tr("ui.layers"), 3, 0), (tr("ui.versions"), 3, 1), (tr("ui.artboards"), 3, 2)] {
+            if ui.button(n).clicked() {
+                self.right = true;
+                match a { 1 => self.tab1 = b, 2 => self.tab2 = b, _ => self.tab3 = b }
+                ui.close_menu();
+            }
+        }
+    }
+}
+pub fn effects_menu() -> Vec<Effect> {
+    vec![
+        Effect::Offset(6.), Effect::RoundCorners(12.), Effect::Roughen { size: 2., detail: 6., seed: 1 }, Effect::ZigZag { size: 4., period: 16., smooth: false },
+        Effect::Twist(40.), Effect::Arc(90.), Effect::Wave { size: 8., period: 60. }, Effect::Mirror { vertical: false, gap: 0. },
+        Effect::RepeatLinear { n: 5, dx: 40., dy: 0. }, Effect::RepeatRadial { n: 8, radius: 80. }, Effect::Perspective([Point::ZERO; 4]),
+    ]
+}
+fn c32(c: &Color) -> Color32 {
+    let r = color::to_rgba(c);
+    Color32::from_rgba_unmultiplied(color::b8(r[0]), color::b8(r[1]), color::b8(r[2]), color::b8(r[3]))
+}
+/// Pulsante colore compatto con selettore a comparsa.
+pub fn swatch(ui: &mut Ui, c: &mut Color) -> bool {
+    let mut k = c32(c);
+    let r = ui.color_edit_button_srgba(&mut k);
+    if r.changed() {
+        let [a, b, d, e] = k.to_srgba_unmultiplied();
+        *c = color::native(Color { a: e as f32 / 255., ..Color::rgb8(a, b, d) });
+    }
+    r.changed()
+}
+fn num(ui: &mut Ui, v: &mut f64, speed: f64) -> bool {
+    ui.add(egui::DragValue::new(v).speed(speed).max_decimals(2)).changed()
+}
+fn tabs(ui: &mut Ui, cur: &mut u8, names: &[&str]) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.), Sense::hover());
+    ui.painter().rect_filled(r, 0., Color32::from_gray(44));
+    let mut x = r.min.x;
+    for (i, n) in names.iter().enumerate() {
+        let on = *cur == i as u8;
+        let g = ui.painter().layout_no_wrap(n.to_string(), FontId::proportional(12.), Color32::from_gray(if on { 240 } else { 165 }));
+        let b = egui::Rect::from_min_size(pos2(x, r.min.y), vec2(g.size().x + 16., 25.));
+        let resp = ui.interact(b, ui.id().with(("tab", *n)), Sense::click());
+        if on { ui.painter().rect_filled(b, 0., Color32::from_gray(56)); }
+        ui.painter().galley(pos2(x + 8., r.center().y - g.size().y / 2.), g, Color32::WHITE);
+        if resp.clicked() { *cur = i as u8 }
+        x += b.width() + 1.;
+    }
+    ui.add_space(3.);
+}
+fn when(t: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    match now.saturating_sub(t) {
+        s if s < 60 => tr("ui.just_now").into(),
+        s if s < 3600 => trf("ui.min_ago", &[format!("{}", s / 60)]),
+        s if s < 86400 => trf("ui.h_ago", &[format!("{}", s / 3600)]),
+        s => trf("ui.days_ago", &[format!("{}", s / 86400)]),
+    }
+}
+impl App {
+    pub fn panels(&mut self, ctx: &egui::Context) {
+        if let Some(b) = self.pn.bottom {
+            egui::TopBottomPanel::bottom("sotto").resizable(true).default_height(230.).height_range(140. ..=600.).show(ctx, |ui| match b {
+                Bottom::Graph => self.graph_panel(ui),
+                Bottom::Sheet => self.sheet_panel(ui),
+            });
+        }
+        if !self.pn.right { return }
+        let f = egui::Frame::new().fill(Color32::from_gray(56));
+        egui::SidePanel::right("pannelli").resizable(true).default_width(296.).width_range(270. ..=460.).frame(f).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.;
+            let h = ui.available_height();
+            let pad = egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 4));
+            egui::TopBottomPanel::top("p1").exact_height(238.).frame(f).show_inside(ui, |ui| {
+                tabs(ui, &mut self.pn.tab1, &[tr("ui.color"), tr("ui.swatches"), tr("ui.gradient")]);
+                pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s1").auto_shrink(false).show(ui, |ui| self.on_part(|a| match a.pn.tab1 {
+                    0 => a.color_panel(ui),
+                    1 => a.swatches(ui),
+                    _ => a.gradient_panel(ui),
+                })));
+            });
+            egui::TopBottomPanel::bottom("p3").resizable(true).default_height(h * 0.34).height_range(120. ..=(h - 420.).max(121.)).frame(f).show_inside(ui, |ui| {
+                tabs(ui, &mut self.pn.tab3, &[tr("ui.layers"), tr("ui.versions"), tr("ui.artboards")]);
+                match self.pn.tab3 {
+                    0 => self.layers(ui),
+                    k => { pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s3").auto_shrink(false).show(ui, |ui| if k == 1 { self.versions(ui) } else { self.boards(ui) })); }
+                }
+            });
+            egui::CentralPanel::default().frame(f).show_inside(ui, |ui| {
+                tabs(ui, &mut self.pn.tab2, &[tr("ui.properties"), tr("ui.appearance"), tr("ui.effects"), tr("ui.constraints")]);
+                pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s2").auto_shrink(false).show(ui, |ui| match self.pn.tab2 {
+                    0 => self.on_part(|a| a.props(ui)),
+                    1 => self.on_part(|a| a.appearance(ui)),
+                    2 => self.effects(ui),
+                    _ => self.constraint_panel(ui),
+                }));
+            });
+        });
+    }
+    /// Ingombro locale dell'oggetto, o solo delle lettere o del pezzo di grafico scelti.
+    fn part_bounds(&self, id: Id) -> kurbo::Rect {
+        use crate::richtext::Part;
+        let d = &self.t().doc;
+        let n = d.node(id).unwrap();
+        let all = crate::scene::local_bounds(d, n);
+        match (self.part(), &n.kind) {
+            (Some(Part::Text(i, r)), _) if i == id => crate::scene::text_layout(d, n).and_then(|(l, m)| l.cells.iter().filter(|c| r.contains(&c.at)).map(|c| (m * c.m).transform_rect_bbox(kurbo::Rect::new(0., -c.up, c.adv, c.down))).reduce(|a, b| a.union(b))),
+            (Some(Part::Chart(i, k)), Kind::Chart(c)) if i == id => Some(path_bbox(&c.part_path(k))),
+            _ => None,
+        }.filter(|r| r.area() > 0.).unwrap_or(all)
+    }
+    fn first(&self) -> Option<&Node> {
+        self.t().sel.first().and_then(|i| self.seen(*i))
+    }
+    fn cur_color(&mut self) -> Color {
+        let stop = self.pn.stop;
+        let p = match self.first() {
+            Some(n) => self.item_of(n).map(|i| n.style[i].paint().clone()),
+            None => if self.slot == Slot::Fill { self.fill.clone() } else { self.stroke.as_ref().map(|s| s.paint.clone()) },
+        };
+        let mut p = p.unwrap_or(Paint::Solid(Color::black()));
+        let shown = self.t().doc.sign(&p);
+        let mut v = p.colors_mut();
+        let i = stop.min(v.len().saturating_sub(1));
+        let c = v.get_mut(i).map(|c| (**c).clone()).unwrap_or_else(|| shown);
+        // senza selezione si mostra il colore come nascerà in questo documento
+        if self.t().sel.is_empty() { color::native(c) } else { c }
+    }
+    // ---------- Colore ----------
+    fn color_panel(&mut self, ui: &mut Ui) {
+        let mut c = self.cur_color();
+        let old = c.clone();
+        ui.horizontal(|ui| {
+            for (m, n) in [(Mode::Hsv, "HSB"), (Mode::Rgb, "RGB"), (Mode::Cmyk, "CMYK"), (Mode::Spot, tr("ui.spot_color"))] { ui.selectable_value(&mut self.pn.mode, m, n); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.;
+                if icons::button(ui, icons::icon(icons::info(Tool::SameColor)), 22., self.tool == Tool::SameColor, tr("ui.select_by_color")).clicked() { self.set_tool(Tool::SameColor) }
+                if icons::button(ui, icons::icon(icons::info(Tool::Picker)), 22., self.cv.dropper, tr("ui.dropper_hint")).clicked() { self.cv.dropper = !self.cv.dropper }
+            });
+        });
+        let slider = |ui: &mut Ui, n: &str, v: &mut f32, k: f32, suf: &str| {
+            ui.horizontal(|ui| {
+                ui.add_sized([14., 16.], egui::Label::new(n));
+                ui.spacing_mut().slider_width = ui.available_width() - 62.;
+                // valore già arrotondato: altrimenti il cursore segnalerebbe una modifica mai fatta
+                let mut x = (*v * k).round();
+                if ui.add(egui::Slider::new(&mut x, 0. ..=k).suffix(suf).max_decimals(0)).changed() { *v = x / k; true } else { false }
+            }).inner
+        };
+        let a = c.a;
+        match self.pn.mode {
+            Mode::Hsv => {
+                let r = color::to_rgba(&c);
+                let id = ui.id().with("hsv");
+                // tonalità ricordata: sui grigi andrebbe persa
+                let (mut h, seen): (egui::ecolor::Hsva, Option<Color>) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+                let g = h.to_srgb();
+                // se il colore è quello appena scelto qui, la conversione in CMYK non deve spostare il cursore
+                if seen.as_ref() != Some(&c) && (0..3).any(|i| g[i].abs_diff(color::b8(r[i])) > 2) {
+                    let n = egui::ecolor::Hsva::from_srgb([color::b8(r[0]), color::b8(r[1]), color::b8(r[2])]);
+                    h = if n.s < 0.01 { egui::ecolor::Hsva { h: h.h, ..n } } else { n };
+                }
+                let w = ui.available_width();
+                let (b, resp) = ui.allocate_exact_size(vec2(w, 108.), Sense::click_and_drag());
+                let (hb, hr) = ui.allocate_exact_size(vec2(w, 14.), Sense::click_and_drag());
+                let mut ch = false;
+                if let Some(p) = resp.interact_pointer_pos() { h.s = ((p.x - b.min.x) / b.width()).clamp(0., 1.); h.v = 1. - ((p.y - b.min.y) / b.height()).clamp(0., 1.); ch = true }
+                if let Some(p) = hr.interact_pointer_pos() { h.h = ((p.x - hb.min.x) / hb.width()).clamp(0., 0.9999); ch = true }
+                let mut m = egui::Mesh::default();
+                let n = 20;
+                for y in 0..=n { for x in 0..=n {
+                    let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+                    m.colored_vertex(b.min + vec2(u * b.width(), v * b.height()), egui::ecolor::Hsva::new(h.h, u, 1. - v, 1.).into());
+                    if x < n && y < n { let i = y * (n + 1) + x; m.add_triangle(i, i + 1, i + n + 1); m.add_triangle(i + 1, i + n + 1, i + n + 2) }
+                } }
+                ui.painter().add(m);
+                let mut m = egui::Mesh::default();
+                for x in 0..=36u32 {
+                    let u = x as f32 / 36.;
+                    for v in [0., 1.] { m.colored_vertex(hb.min + vec2(u * hb.width(), v * hb.height()), egui::ecolor::Hsva::new(u, 1., 1., 1.).into()) }
+                    if x < 36 { let i = x * 2; m.add_triangle(i, i + 1, i + 2); m.add_triangle(i + 1, i + 2, i + 3) }
+                }
+                ui.painter().add(m);
+                ui.painter().circle_stroke(b.min + vec2(h.s * b.width(), (1. - h.v) * b.height()), 5., Line::new(1.8_f32, if h.v > 0.6 { Color32::BLACK } else { Color32::WHITE }));
+                let hx = hb.min.x + h.h * hb.width();
+                ui.painter().rect_stroke(egui::Rect::from_center_size(pos2(hx, hb.center().y), vec2(5., 16.)), 1., Line::new(1.5_f32, Color32::WHITE), StrokeKind::Middle);
+                if ch { let g = h.to_srgb(); c = color::native(Color { a, ..Color::rgb8(g[0], g[1], g[2]) }) }
+                ui.data_mut(|d| d.insert_temp(id, (h, Some(c.clone()))));
+            }
+            Mode::Rgb => {
+                let r = color::to_rgba(&c);
+                let id = ui.id().with("rgb");
+                let mut v = match ui.data(|d| d.get_temp::<([f32; 3], Color)>(id)) { Some((v, s)) if s == c => v, _ => [r[0], r[1], r[2]] };
+                let mut ch = false;
+                for (i, n) in ["R", "G", "B"].iter().enumerate() { ch |= slider(ui, n, &mut v[i], 255., "") }
+                if ch { c = color::native(Color { space: Space::Rgb(v), a }); ui.data_mut(|d| d.insert_temp(id, (v, c.clone()))) }
+            }
+            Mode::Cmyk => {
+                let mut v = color::to_cmyk(&c);
+                let mut ch = false;
+                for (i, n) in ["C", "M", "Y", "K"].iter().enumerate() { ch |= slider(ui, n, &mut v[i], 100., "%") }
+                if ch { c = Color { space: Space::Cmyk(v), a } }
+                let tac: f32 = v.iter().sum::<f32>() * 100.;
+                if tac > 300. { ui.colored_label(Color32::from_rgb(255, 170, 70), trf("ui.coverage_too_much_ink_for_many_papers", &[format!("{:.0}", tac)])); }
+                if !matches!(c.space, Space::Cmyk(_)) { ui.weak(tr("ui.move_a_slider_to_switch_to_native_cmyk")); }
+            }
+            Mode::Spot => {
+                let (mut nm, mut alt, mut t) = match &c.space { Space::Spot(n, k, t) => (n.clone(), *k, *t), _ => (self.pn.spot.clone(), color::to_cmyk(&c), 1.) };
+                let mut ch = false;
+                ui.horizontal(|ui| { ui.label(tr("ui.name")); ch |= ui.text_edit_singleline(&mut nm).changed() });
+                ch |= slider(ui, "%", &mut t, 100., "%");
+                ui.weak(tr("ui.cmyk_equivalent_for_the_screen"));
+                for (i, n) in ["C", "M", "Y", "K"].iter().enumerate() { ch |= slider(ui, n, &mut alt[i], 100., "%") }
+                self.pn.spot = nm.clone();
+                let is = matches!(c.space, Space::Spot(..));
+                if ch && is || (!is && ui.button(tr("ui.apply_as_spot_color")).clicked()) { c = Color { space: Space::Spot(nm, alt, t), a } }
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(tr("ui.opacity"));
+            let mut o = c.a * 100.;
+            if ui.add(egui::DragValue::new(&mut o).range(0. ..=100.).suffix("%").max_decimals(0)).changed() { c.a = o / 100. }
+            let id = ui.id().with("hex");
+            let mut h: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| color::hex(&c));
+            let r = ui.add(egui::TextEdit::singleline(&mut h).desired_width(62.));
+            if r.changed() { if let Some(n) = color::parse_css(&h) { c = color::native(Color { a: c.a, ..n }) } }
+            if r.has_focus() { ui.data_mut(|d| d.insert_temp(id, h)) } else { ui.data_mut(|d| d.remove::<String>(id)) }
+            if ui.button(tr("ui.none")).clicked() { self.clear_slot() }
+        });
+        if c != old { self.set_color(c) }
+    }
+    fn clear_slot(&mut self) {
+        if self.t().sel.is_empty() {
+            if self.slot == Slot::Fill { self.fill = None } else { self.stroke = None }
+            return;
+        }
+        let v: Vec<(Id, usize)> = self.t().sel.iter().filter_map(|i| Some((*i, self.item_of(self.seen(*i)?)?))).collect();
+        self.change(tr("ui.remove_color"), |d| for (i, k) in v { d.edit(i, |n| drop(n.style.remove(k))); });
+        self.pn.item = None;
+    }
+    fn swatches(&mut self, ui: &mut Ui) {
+        let v = self.t().doc.swatches.clone();
+        let (mut set, mut del) = (None, None);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4., 4.);
+            for (i, c) in v.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(vec2(24., 24.), Sense::click());
+                ui.painter().rect_filled(r, 2., c32(c));
+                if let Space::Spot(..) = c.space { ui.painter().circle_filled(r.right_bottom() - vec2(5., 5.), 3., Color32::WHITE); }
+                if resp.hovered() { ui.painter().rect_stroke(r, 2., Line::new(2_f32, Color32::WHITE), StrokeKind::Outside); }
+                if resp.clicked() { set = Some(c.clone()) }
+                if resp.secondary_clicked() { del = Some(i) }
+                resp.on_hover_text(match &c.space {
+                    Space::Rgb(_) => color::hex(c),
+                    Space::Cmyk(k) => format!("C{:.0} M{:.0} Y{:.0} K{:.0}", k[0] * 100., k[1] * 100., k[2] * 100., k[3] * 100.),
+                    Space::Spot(n, _, t) => trf("ui.spot_color_tooltip", &[n.to_string(), format!("{:.0}", t * 100.)]),
+                });
+            }
+        });
+        if let Some(c) = set { self.set_color(c) }
+        if let Some(i) = del { self.change(tr("ui.delete_swatch"), |d| d.swatches.remove(i)); }
+        ui.add_space(4.);
+        if ui.button(tr("ui.add_the_current_color")).clicked() { let c = self.cur_color(); self.change(tr("ui.add_swatch"), |d| d.swatches.push(c)) }
+        ui.weak(tr("ui.right_click_a_swatch_to_delete_it"));
+        self.pattern_swatches(ui);
+    }
+    fn gradient_panel(&mut self, ui: &mut Ui) {
+        let Some((id, k, p)) = self.first().and_then(|n| { let i = self.item_of(n)?; Some((n.id, i, n.style[i].paint().clone())) }) else {
+            ui.weak(tr("ui.select_an_object_with_a_fill_or_a"));
+            return;
+        };
+        let bb = self.part_bounds(id);
+        let world = self.t().doc.world(id);
+        let mut np = p.clone();
+        let c = self.t().doc.sign(&p);
+        let mut e = c.lerp(&Color::white(), 0.85);
+        e.a = c.a;
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(matches!(p, Paint::Solid(_)), tr("ui.solid")).clicked() { np = Paint::Solid(c.clone()) }
+            for (g, n) in [(GradKind::Linear, tr("ui.linear")), (GradKind::Radial, tr("ui.radial")), (GradKind::Conic, tr("ui.conic"))] {
+                if ui.selectable_label(matches!(&p, Paint::Grad { kind, .. } if *kind == g), n).clicked() {
+                    let (p0, p1) = if g == GradKind::Linear { (Point::new(bb.x0, bb.center().y), Point::new(bb.x1, bb.center().y)) } else { (bb.center(), Point::new(bb.x1, bb.center().y)) };
+                    let stops = if let Paint::Grad { stops, .. } = &p { stops.clone() } else { vec![Stop { t: 0., color: c.clone() }, Stop { t: 1., color: e.clone() }] };
+                    np = Paint::Grad { kind: g, stops, p0, p1, ratio: 1., spread: Spread::Pad };
+                    self.cv.gmode = GMode::Kind(g);
+                }
+            }
+            if ui.selectable_label(matches!(p, Paint::Freeform(_)), tr("ui.freeform")).clicked() && !matches!(p, Paint::Freeform(_)) {
+                np = Paint::Freeform(vec![(bb.origin().lerp(bb.center(), 0.4), c.clone()), (Point::new(bb.x1, bb.y1).lerp(bb.center(), 0.4), e.clone())]);
+                self.cv.gmode = GMode::Free;
+            }
+            if ui.selectable_label(matches!(p, Paint::Diffusion(_)), tr("ui.diffusion")).clicked() && !matches!(p, Paint::Diffusion(_)) {
+                let l = SubPath { nodes: vec![PNode::corner(Point::new(bb.x0, bb.center().y)), PNode::corner(Point::new(bb.x1, bb.center().y))], closed: false };
+                np = Paint::Diffusion(vec![DiffCurve { path: l, left: e.clone(), right: c.clone() }]);
+                self.cv.gmode = GMode::Diff;
+            }
+            if ui.selectable_label(matches!(p, Paint::Pattern { .. }), tr("ui.pattern")).clicked() && !matches!(p, Paint::Pattern { .. }) {
+                match self.t().doc.patterns.first() { Some(q) => np = Paint::Pattern { id: q.id, xf: Affine::IDENTITY, fixed: false }, None => self.pn.tab1 = 1 }
+            }
+        });
+        if matches!(np, Paint::Pattern { .. }) { self.pattern_controls(ui, &mut np, bb, world) }
+        let stop = &mut self.pn.stop;
+        let row = |ui: &mut Ui, i: usize, stop: &mut usize| if ui.selectable_label(*stop == i, format!("{}", i + 1)).clicked() { *stop = i };
+        match &mut np {
+            Paint::Pattern { .. } => {}
+            Paint::Solid(c) => drop(ui.horizontal(|ui| { ui.label(tr("ui.color")); swatch(ui, c) })),
+            Paint::Grad { stops, spread, kind, ratio, .. } => {
+                let mut del = None;
+                let n = stops.len();
+                for (i, s) in stops.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        row(ui, i, stop);
+                        swatch(ui, &mut s.color);
+                        let mut t = s.t * 100.;
+                        if ui.add(egui::DragValue::new(&mut t).range(0. ..=100.).suffix("%").max_decimals(1)).changed() { s.t = t / 100. }
+                        if n > 2 && icons::button(ui, icons::TRASH, 18., false, tr("ui.delete")).clicked() { del = Some(i) }
+                    });
+                }
+                if let Some(i) = del { stops.remove(i); }
+                ui.horizontal(|ui| {
+                    if ui.button(tr("ui.add_color")).clicked() && n < 32 {
+                        let i = (*stop).min(n - 2);
+                        let (a, b) = (stops[i].clone(), stops[i + 1].clone());
+                        stops.insert(i + 1, Stop { t: (a.t + b.t) / 2., color: a.color.lerp(&b.color, 0.5) });
+                        *stop = i + 1;
+                    }
+                    if ui.button(tr("ui.reverse")).clicked() { stops.reverse(); stops.iter_mut().for_each(|s| s.t = 1. - s.t) }
+                    egui::ComboBox::from_id_salt("spread").width(80.).selected_text([tr("ui.pad"), tr("ui.repeat"), tr("ui.reflect")][*spread as usize]).show_ui(ui, |ui| for (s, n) in [(Spread::Pad, tr("ui.pad")), (Spread::Repeat, tr("ui.repeat")), (Spread::Reflect, tr("ui.reflect"))] { ui.selectable_value(spread, s, n); });
+                });
+                stops.sort_by(|a, b| a.t.total_cmp(&b.t));
+                if *kind == GradKind::Radial { ui.horizontal(|ui| { ui.label(tr("ui.squash")); ui.add(egui::DragValue::new(ratio).range(0.05..=20.).speed(0.01)) }); }
+            }
+            Paint::Freeform(v) => {
+                let (mut del, n) = (None, v.len());
+                for (i, s) in v.iter_mut().enumerate() { ui.horizontal(|ui| { row(ui, i, stop); swatch(ui, &mut s.1); if n > 1 && icons::button(ui, icons::TRASH, 18., false, tr("ui.delete")).clicked() { del = Some(i) } }); }
+                if let Some(i) = del { v.remove(i); }
+                ui.weak(tr("ui.gradient_tool_g_click_to_add_points"));
+            }
+            Paint::Diffusion(v) => {
+                let (mut del, n) = (None, v.len());
+                for (i, s) in v.iter_mut().enumerate() { ui.horizontal(|ui| { ui.label(trf("ui.curve_n", &[format!("{}", i + 1)])); swatch(ui, &mut s.left); swatch(ui, &mut s.right); if n > 1 && icons::button(ui, icons::TRASH, 18., false, tr("ui.delete")).clicked() { del = Some(i) } }); }
+                if let Some(i) = del { v.remove(i); }
+                ui.weak(tr("ui.gradient_tool_g_diffusion_curves_draw"));
+            }
+        }
+        if np != p { self.change(tr("ui.gradient"), |d| d.edit(id, |n| *n.style[k].paint_mut() = np)); }
+    }
+    // ---------- Proprietà ----------
+    pub fn align_bar(&mut self, ui: &mut Ui) {
+        let a = [(Al::L, tr("ui.align_left")), (Al::CX, tr("ui.align_horizontal_centers")), (Al::R, tr("ui.align_right")), (Al::T, tr("ui.align_top")), (Al::CY, tr("ui.align_vertical_centers")), (Al::B, tr("ui.align_bottom"))];
+        ui.spacing_mut().item_spacing.x = 2.;
+        for (i, (k, n)) in a.into_iter().enumerate() {
+            if icons::button(ui, icons::ALIGN[i], 22., false, n).clicked() { let (b, o) = (self.pn.to_board, self.pn.optical); self.do_align(k, b, o) }
+        }
+        ui.spacing_mut().item_spacing.x = 6.;
+        ui.checkbox(&mut self.pn.optical, tr("ui.optical")).on_hover_text(tr("ui.centers_on_visual_weight_instead_of_the"));
+        ui.checkbox(&mut self.pn.to_board, tr("ui.to_artboard"));
+    }
+    /// Raggio degli angoli di tutte le forme scelte, anche dentro i gruppi.
+    fn corners(&mut self, ui: &mut Ui) {
+        let d = &self.t().doc;
+        let mut stack: Vec<Id> = ops::tops(d, &self.t().sel);
+        let mut v: Vec<(Id, bool, Corners)> = vec![];
+        while let Some(i) = stack.pop() {
+            let Some(n) = d.node(i) else { continue };
+            match &n.kind {
+                Kind::Group { children, .. } => stack.extend(children.iter().map(|c| c.id)),
+                Kind::Rect { r, .. } if n.corners.r == 0. => v.push((i, true, Corners { r: *r, which: Which::All })),
+                Kind::Rect { .. } | Kind::Path(_) | Kind::Star { .. } | Kind::Ellipse { arc: Some(_), .. } | Kind::Text(_) => v.push((i, false, n.corners)),
+                _ => {}
+            }
+        }
+        let Some(cur) = v.iter().find(|x| !x.1).or(v.first()).copied() else { return };
+        let mut c = cur.2;
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(tr("ui.corner_radius"));
+            ui.add(egui::DragValue::new(&mut c.r).range(0. ..=5000.).speed(0.3).max_decimals(1)).on_hover_text(tr("ui.corner_radius_hint"));
+        });
+        // in un rettangolo gli angoli sono tutti sporgenti
+        if !cur.1 {
+            ui.horizontal(|ui| for (w, k, h) in [(Which::All, "ui.corners_all", "ui.corners_all_hint"), (Which::Convex, "ui.corners_convex", "ui.corners_convex_hint"), (Which::Concave, "ui.corners_concave", "ui.corners_concave_hint")] {
+                ui.selectable_value(&mut c.which, w, tr(k)).on_hover_text(tr(h));
+            });
+        }
+        if c != cur.2 {
+            self.change(tr("ui.corner_radius"), |d| for (i, rect, _) in &v {
+                d.edit(*i, |n| match &mut n.kind {
+                    Kind::Rect { r, .. } if *rect => *r = if c.which == Which::Concave { 0. } else { c.r },
+                    _ => n.corners = c,
+                });
+            });
+        }
+    }
+    fn props(&mut self, ui: &mut Ui) {
+        let Some(n) = self.first().cloned() else {
+            let mut g = self.t().doc.grid;
+            ui.weak(tr("ui.nothing_selected"));
+            let (mut cm, mut bl) = (self.t().doc.cmyk, self.t().doc.bleed * 25.4 / 96.);
+            ui.horizontal(|ui| {
+                ui.label(tr("ui.document_colors"));
+                ui.selectable_value(&mut cm, false, "RGB").on_hover_text(tr("ui.rgb_hint"));
+                ui.selectable_value(&mut cm, true, "CMYK").on_hover_text(tr("ui.cmyk_hint"));
+            });
+            if cm != self.t().doc.cmyk { self.change(tr("ui.document_colors"), |d| d.cmyk = cm); self.pn.color_mode(cm) }
+            if cm && ui.button(tr("ui.convert_existing_colors")).clicked() { self.change(tr("ui.convert_existing_colors"), ops::all_to_cmyk) }
+            ui.horizontal(|ui| { ui.label(tr("ui.bleed")); if ui.add(egui::DragValue::new(&mut bl).range(0. ..=50.).suffix(" mm").speed(0.1).max_decimals(1)).changed() { self.change(tr("ui.bleed"), |d| d.bleed = bl * 96. / 25.4) } });
+            ui.horizontal(|ui| { ui.label(tr("ui.grid_spacing")); if ui.add(egui::DragValue::new(&mut g).range(0.1..=1000.).speed(0.2)).changed() { self.change(tr("ui.grid"), |d| d.grid = g) } });
+            return;
+        };
+        let many = self.t().sel.len() > 1;
+        if let Some(b) = ops::sel_bounds(&self.t().doc, &self.t().sel) {
+            let (mut x, mut y, mut w, mut h) = (b.x0, b.y0, b.width(), b.height());
+            egui::Grid::new("pos").num_columns(4).show(ui, |ui| {
+                ui.label("X"); let a = num(ui, &mut x, 0.5); ui.label(tr("ui.width_short")); let c = num(ui, &mut w, 0.5); ui.end_row();
+                ui.label("Y"); let a2 = num(ui, &mut y, 0.5); ui.label(tr("ui.height_short")); let c2 = num(ui, &mut h, 0.5); ui.end_row();
+                if a || a2 { self.act(tr("ui.move"), |d, s| { ops::transform(d, s, Affine::translate((x - b.x0, y - b.y0))); None }) }
+                if (c || c2) && w > 0.01 && h > 0.01 {
+                    let k = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(if b.width() > 1e-9 { w / b.width() } else { 1. }, if b.height() > 1e-9 { h / b.height() } else { 1. }) * Affine::translate(-b.origin().to_vec2());
+                    self.act(tr("ui.resize"), |d, s| {
+                        for i in ops::tops(d, s) {
+                            let world = d.world(i);
+                            if !(world.as_coeffs()[1].abs() < 1e-9 && { let mut ok = false; d.edit(i, |n| ok = n.bake(world.inverse() * k * world)); ok }) { ops::transform(d, &[i], k) }
+                        }
+                        None
+                    })
+                }
+                let c = n.xf.as_coeffs();
+                let a0 = (c[1].atan2(c[0]).to_degrees() * 1e4).round() / 1e4 + 0.;
+                let mut a = a0;
+                ui.label("°");
+                if num(ui, &mut a, 0.5) { self.act(tr("ui.rotate"), |d, s| { ops::transform(d, s, Affine::rotate_about((a - a0).to_radians(), b.center())); None }) }
+                ui.end_row();
+            });
+        }
+        ui.horizontal(|ui| self.align_bar(ui));
+        ui.horizontal(|ui| {
+            if ui.button(tr("ui.distribute_horiz")).clicked() { self.act(tr("ui.distribute"), |d, s| { ops::distribute(d, s, false); None }) }
+            if ui.button(tr("ui.distribute_vert")).clicked() { self.act(tr("ui.distribute"), |d, s| { ops::distribute(d, s, true); None }) }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(tr("ui.opacity"));
+            let mut o = n.opacity * 100.;
+            if ui.add(egui::DragValue::new(&mut o).range(0. ..=100.).suffix("%").max_decimals(0)).changed() { self.edit_sel(tr("ui.opacity"), |n| n.opacity = o / 100.) }
+            let mut m = n.mode;
+            egui::ComboBox::from_id_salt("fusione").width(120.).height(400.).selected_text(tr(m.info().0)).show_ui(ui, |ui| BlendMode::ALL.iter().for_each(|b| drop(ui.selectable_value(&mut m, b.0, tr(b.1)))));
+            if m != n.mode { self.edit_sel(tr("ui.blend_mode"), |n| n.mode = m) }
+        });
+        let mut oi = n.optical_ignore;
+        if ui.checkbox(&mut oi, tr("ui.ignore_in_optical_alignment_tm")).changed() { self.edit_sel(tr("ui.ignore_in_optical_alignment"), |n| n.optical_ignore = oi) }
+        self.corners(ui);
+        if many { return }
+        ui.separator();
+        let id = n.id;
+        let mut k = n.kind.clone();
+        let mut open_graph = false;
+        match &mut k {
+            Kind::Ellipse { arc, .. } => {
+                let cur = arc.map_or(0, |a| 1 + a.mode as usize);
+                let names = ["ui.arc_full", "ui.arc_pie", "ui.arc_chord", "ui.arc_open"];
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("arco").width(110.).selected_text(tr(names[cur])).show_ui(ui, |ui| for (i, k) in names.iter().enumerate() {
+                        if ui.selectable_label(i == cur, tr(k)).clicked() {
+                            let old = arc.unwrap_or(EArc { a0: 0., a1: 270., mode: ArcMode::Pie });
+                            *arc = [ArcMode::Pie, ArcMode::Chord, ArcMode::Open].get(i.wrapping_sub(1)).map(|m| EArc { mode: *m, ..old });
+                        }
+                    });
+                    if let Some(a) = arc {
+                        ui.label(tr("ui.from")); ui.add(egui::DragValue::new(&mut a.a0).range(-360. ..=360.).suffix("°").max_decimals(1));
+                        ui.label(tr("ui.to")); ui.add(egui::DragValue::new(&mut a.a1).range(-360. ..=720.).suffix("°").max_decimals(1));
+                    }
+                });
+            }
+            Kind::Star { n, r1, r2, poly, .. } => {
+                ui.horizontal(|ui| { ui.label(tr("ui.points")); ui.add(egui::DragValue::new(n).range(3..=500)); ui.checkbox(poly, tr("ui.polygon")) });
+                ui.horizontal(|ui| { ui.label(tr("ui.radii")); num(ui, r1, 0.3); if !*poly { num(ui, r2, 0.3); } });
+            }
+            Kind::Spiral { turns, r, .. } => drop(ui.horizontal(|ui| { ui.label(tr("ui.turns")); ui.add(egui::DragValue::new(turns).range(0.1..=100.).speed(0.05)); ui.label(tr("ui.radius")); num(ui, r, 0.3) })),
+            Kind::Blend { steps, ease, .. } => {
+                ui.horizontal(|ui| { ui.label(tr("ui.steps")); ui.add(egui::DragValue::new(steps).range(0..=500)); ui.label(tr("ui.easing")); ui.add(egui::DragValue::new(ease).range(0.1..=8.).speed(0.02)) });
+                ui.weak(tr("ui.object_ungroup_gives_back_the_two_end"));
+            }
+            Kind::Group { layout: Some(l), .. } => {
+                ui.strong(tr("ui.auto_layout"));
+                ui.horizontal(|ui| { ui.selectable_value(&mut l.vertical, false, tr("ui.row")); ui.selectable_value(&mut l.vertical, true, tr("ui.column")); ui.label(tr("ui.gap")); num(ui, &mut l.gap, 0.3); ui.label(tr("ui.padding")); num(ui, &mut l.pad, 0.3) });
+                ui.horizontal(|ui| for (i, s) in [tr("ui.start"), tr("ui.center"), tr("ui.end")].iter().enumerate() { ui.selectable_value(&mut l.align, i as u8, *s); });
+                ui.weak(tr("ui.if_the_first_item_is_named_background"));
+            }
+            Kind::Graph(_) => open_graph = ui.button(tr("ui.open_the_node_graph")).clicked(),
+            Kind::Image(i) => {
+                if let Some(v) = &i.video { ui.add(egui::Label::new(trf("ui.video_from", &[v.path.rsplit(['/', '\\']).next().unwrap_or("").to_string(), format!("{:.2}", v.t)])).truncate()).on_hover_text(&v.path); }
+                ui.label(trf("ui.image_px", &[i.w.to_string(), i.h.to_string()]));
+                if ui.button(tr("ui.trace")).clicked() { self.start_trace() }
+            }
+            Kind::Net(net) => {
+                ui.label(trf("ui.network_nodes_edges_regions", &[net.verts.len().to_string(), net.edges.len().to_string(), net.faces.len().to_string()]));
+                ui.horizontal_wrapped(|ui| for f in net.faces.iter_mut() { if let Some(Paint::Solid(c)) = &mut f.paint { swatch(ui, c); } });
+            }
+            Kind::Clone(o) => if ui.button(tr("ui.select_the_original")).clicked() { let o = *o; self.tab().sel = vec![o] },
+            Kind::Chart(c) => self.chart_props(ui, c, id),
+            Kind::Text(t) => {
+                if self.part().is_some() { ui.weak(tr("ui.styling_selected_letters")); }
+                egui::ComboBox::from_id_salt("font").width(200.).height(420.).selected_text(&t.family).show_ui(ui, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.pn.font).hint_text(tr("ui.search_fonts")));
+                    let q = self.pn.font.to_lowercase();
+                    crate::text::families().iter().filter(|f| f.to_lowercase().contains(&q)).for_each(|f| drop(ui.selectable_value(&mut t.family, f.clone(), f)));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("ui.size")); ui.add(egui::DragValue::new(&mut t.size).range(1. ..=5000.).speed(0.3).max_decimals(1));
+                    egui::ComboBox::from_id_salt("peso").width(90.).selected_text(format!("{}", t.weight)).show_ui(ui, |ui| for (w, s) in [(300, tr("ui.light_300")), (400, tr("ui.regular_400")), (500, tr("ui.medium_500")), (700, tr("ui.bold_700")), (900, tr("ui.black_900"))] { ui.selectable_value(&mut t.weight, w, s); });
+                    ui.checkbox(&mut t.italic, tr("ui.italic"));
+                });
+                if t.on_path.is_none() {
+                    ui.horizontal(|ui| dir_buttons(ui, &mut t.dir));
+                    if t.vertical() { ui.horizontal(|ui| for (o, s, h) in [(Orient::Auto, "ui.letters_auto", "ui.letters_auto_hint"), (Orient::Upright, "ui.letters_upright", "ui.letters_upright_hint"), (Orient::Sideways, "ui.letters_sideways", "ui.letters_sideways_hint")] { ui.selectable_value(&mut t.orient, o, tr(s)).on_hover_text(tr(h)); }); }
+                }
+                let side = if t.vertical() { ["ui.start", "ui.center", "ui.end"] } else { ["ui.left", "ui.center", "ui.right"] }.map(tr);
+                ui.horizontal(|ui| { for (i, s) in side.iter().enumerate() { ui.selectable_value(&mut t.align, i as u8, *s); } });
+                ui.horizontal(|ui| { ui.label(tr("ui.line_height")); ui.add(egui::DragValue::new(&mut t.line_h).range(0.5..=5.).speed(0.01)); ui.label(tr("ui.spacing")); num(ui, &mut t.spacing, 0.05) });
+                let mut bx = t.box_w.is_some();
+                ui.horizontal(|ui| { if ui.checkbox(&mut bx, tr("ui.wrapping_text_box")).changed() { t.box_w = bx.then_some(240.) } if let Some(w) = &mut t.box_w { ui.add(egui::DragValue::new(w).range(5. ..=20000.)); } });
+                if t.on_path.is_some() && ui.button(tr("ui.detach_from_path")).clicked() { t.on_path = None }
+                if ui.button(tr("ui.edit_the_text")).clicked() { self.cv.edit_text = Some((id, true)) }
+            }
+            _ => {}
+        }
+        if open_graph { self.pn.bottom = Some(Bottom::Graph) }
+        // cambiando direzione il testo resta dov'è
+        if let (Kind::Text(a), Kind::Text(b)) = (&n.kind, &k) { if a.dir != b.dir { let dir = b.dir; self.raw_change(tr("ui.text_direction"), |d| ops::set_dir(d, id, dir)); return } }
+        if k != n.kind && self.t().doc.node(id).is_some() { self.change(tr("ui.properties"), |d| d.edit(id, |n| n.kind = k)); }
+    }
+    fn chart_props(&mut self, ui: &mut Ui, c: &mut crate::chart::Chart, id: Id) {
+        use crate::chart::{ChartKind, Key};
+        ui.horizontal(|ui| for (k, n) in ChartKind::ALL { ui.selectable_value(&mut c.kind, k, tr(n)); });
+        ui.horizontal(|ui| {
+            ui.label(tr("ui.chart_data")).on_hover_text(tr("ui.chart_linked_hint"));
+            ui.add(egui::TextEdit::singleline(&mut c.range).desired_width(80.)).on_hover_text(tr("ui.chart_linked_hint"));
+            if ui.button(tr("ui.chart_open_sheet")).clicked() { self.pn.bottom = Some(Bottom::Sheet) }
+        });
+        if sheet::parse_range(&c.range).is_none() { ui.colored_label(Color32::from_rgb(255, 190, 90), trf("ui.chart_bad_range", &[c.range.clone()])); }
+        if c.has_negative_pie() { ui.colored_label(Color32::from_rgb(255, 190, 90), tr("ui.chart_pie_negative")); }
+        if c.kind == ChartKind::Pie && c.series.len() > 1 { ui.weak(tr("ui.chart_pie_first")); }
+        ui.horizontal(|ui| { ui.checkbox(&mut c.legend, tr("ui.chart_legend")); ui.checkbox(&mut c.values, tr("ui.chart_values")); ui.checkbox(&mut c.flip, tr("ui.chart_flip")).on_hover_text(tr("ui.chart_flip_hint")) });
+        ui.horizontal(|ui| {
+            ui.label(tr("ui.size")); ui.add(egui::DragValue::new(&mut c.title.size).range(1. ..=1000.).speed(0.2).max_decimals(1));
+            let mut g = c.gap * 100.;
+            ui.label(tr("ui.gap")); if ui.add(egui::DragValue::new(&mut g).range(0. ..=95.).suffix("%").max_decimals(0)).changed() { c.gap = g / 100. }
+            if ui.button(tr("ui.chart_edit_title")).clicked() { self.cv.edit_text = Some((id, true)) }
+        });
+        if ui.button(tr("ui.chart_own_data")).on_hover_text(tr("ui.chart_own_data_hint")).clicked() {
+            let c = c.clone();
+            self.raw_change(tr("ui.chart_own_data"), |d| {
+                let r = crate::chart::copy_cells(&mut d.sheet, &c);
+                d.edit(id, |n| if let Kind::Chart(c) = &mut n.kind { c.range = r });
+            });
+        }
+        ui.separator();
+        let cur = self.chart_part.filter(|p| p.0 == id).map(|p| p.1);
+        ui.horizontal(|ui| { ui.strong(tr("ui.chart_parts")); if cur.is_some() && ui.button(tr("ui.chart_all")).clicked() { self.chart_part = None } });
+        ui.weak(tr("ui.chart_parts_hint"));
+        let mut keys: Vec<Key> = vec![];
+        for s in 0..c.series.len().min(if c.kind == ChartKind::Pie { 1 } else { 40 }) {
+            if c.kind != ChartKind::Pie { keys.push(Key { s, i: None }) }
+            if c.kind == ChartKind::Pie || (c.kind == ChartKind::Bars && (c.series.len() == 1 || cur.is_some_and(|k| k.s == s))) { keys.extend((0..c.labels.len().min(60)).map(|i| Key { s, i: Some(i) })) }
+        }
+        let base = self.t().doc.node(id).map(|n| n.style.clone()).unwrap_or_default();
+        for k in keys {
+            ui.horizontal(|ui| {
+                if k.i.is_some() && c.kind != ChartKind::Pie { ui.add_space(14.) }
+                let col = c.style_of(k, &base).iter().find(|s| s.visible).map(|s| match s.paint() { p => self.t().doc.sign(p) });
+                let (r, _) = ui.allocate_exact_size(vec2(16., 14.), Sense::hover());
+                if let Some(col) = col { ui.painter().rect_filled(r, 2., c32(&col)); }
+                if ui.selectable_label(cur == Some(k), c.part_name(k)).clicked() { self.chart_part = Some((id, k)); self.pn.item = None }
+                if c.parts.iter().any(|p| p.key == k) && icons::button(ui, icons::TRASH, 16., false, tr("ui.chart_reset_part")).clicked() { c.parts.retain(|p| p.key != k) }
+            });
+        }
+    }
+    // ---------- Aspetto ----------
+    fn appearance(&mut self, ui: &mut Ui) {
+        let Some(n) = self.first().cloned() else {
+            ui.weak(tr("ui.style_for_new_objects"));
+            let mut on = self.stroke.is_some();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut on, tr("ui.stroke")).changed() { self.stroke = on.then(|| Stroke::new(Color::black(), 2.)) }
+                if let Some(s) = &mut self.stroke { ui.add(egui::DragValue::new(&mut s.width).range(0. ..=1000.).speed(0.1)); }
+            });
+            return;
+        };
+        if matches!(n.kind, Kind::Group { .. } | Kind::Blend { .. } | Kind::Clone(_) | Kind::Image(_)) { ui.weak(tr("ui.this_item_has_no_appearance_of_its_own")); return }
+        let mut st = n.style.clone();
+        ui.horizontal(|ui| {
+            if ui.button(tr("ui.add_fill")).clicked() { st.push(AppItem::fill(Paint::Solid(Color::rgb8(120, 170, 255)))) }
+            if ui.button(tr("ui.add_stroke")).clicked() { let mut s = Stroke::new(Color::black(), 4.); s.join = Join::Round; st.push(AppItem::stroke(s)) }
+        });
+        let cur = self.item_of(&n);
+        let (mut mv, mut del) = (None, None);
+        for i in (0..st.len()).rev() {
+            let on = cur == Some(i);
+            egui::Frame::new().fill(Color32::from_gray(if on { 72 } else { 62 })).inner_margin(6).corner_radius(3).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let it = &mut st[i];
+                let stroke = matches!(it.look, Look::Stroke(_));
+                ui.horizontal(|ui| {
+                    if icons::button(ui, icons::EYE, 18., false, tr("ui.show_or_hide")).clicked() { it.visible = !it.visible }
+                    let (r, resp) = ui.allocate_exact_size(vec2(20., 18.), Sense::click());
+                    ui.painter().rect_filled(r, 2., c32(&self.t().doc.sign(it.paint())));
+                    let t = RichText::new(if stroke { tr("ui.stroke") } else { tr("ui.fill") });
+                    if resp.clicked() || ui.selectable_label(on, if it.visible { t } else { t.weak().strikethrough() }).clicked() {
+                        self.pn.item = Some(i);
+                        self.slot = if stroke { Slot::Stroke } else { Slot::Fill };
+                    }
+                    let mut o = it.opacity * 100.;
+                    if ui.add(egui::DragValue::new(&mut o).range(0. ..=100.).suffix("%").max_decimals(0)).changed() { it.opacity = o / 100. }
+                    if icons::button(ui, icons::UP, 18., false, tr("ui.move_up")).clicked() { mv = Some((i, i + 1)) }
+                    if icons::button(ui, icons::DOWN, 18., false, tr("ui.move_down")).clicked() && i > 0 { mv = Some((i, i - 1)) }
+                    if icons::button(ui, icons::TRASH, 18., false, tr("ui.delete")).clicked() { del = Some(i) }
+                });
+                if !on { return }
+                match &mut it.look {
+                    Look::Stroke(s) => {
+                        ui.horizontal(|ui| {
+                            ui.label(tr("ui.thickness")); ui.add(egui::DragValue::new(&mut s.width).range(0. ..=5000.).speed(0.1).max_decimals(2));
+                            for (a, n) in [(Align::Inside, tr("ui.inside")), (Align::Center, tr("ui.center")), (Align::Outside, tr("ui.outside"))] { ui.selectable_value(&mut s.align, a, n); }
+                        });
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("est").width(76.).selected_text([tr("ui.cap_butt"), tr("ui.cap_round"), tr("ui.cap_square")][s.cap as usize]).show_ui(ui, |ui| for (a, n) in [(Cap::Butt, tr("ui.cap_butt")), (Cap::Round, tr("ui.cap_round")), (Cap::Square, tr("ui.cap_square"))] { ui.selectable_value(&mut s.cap, a, n); });
+                            egui::ComboBox::from_id_salt("giu").width(76.).selected_text([tr("ui.corner"), tr("ui.join_round"), tr("ui.join_bevel")][s.join as usize]).show_ui(ui, |ui| for (a, n) in [(Join::Miter, tr("ui.corner")), (Join::Round, tr("ui.join_round")), (Join::Bevel, tr("ui.join_bevel"))] { ui.selectable_value(&mut s.join, a, n); });
+                            let b = BrushKind::ALL.iter().find(|b| Some(b.0) == s.brush).map(|b| tr(b.1)).unwrap_or(tr("ui.uniform"));
+                            egui::ComboBox::from_id_salt("pen").width(90.).selected_text(b).show_ui(ui, |ui| { ui.selectable_value(&mut s.brush, None, tr("ui.uniform")); BrushKind::ALL.iter().for_each(|b| drop(ui.selectable_value(&mut s.brush, Some(b.0), tr(b.1)))) });
+                        });
+                        ui.horizontal(|ui| {
+                            let mut d = !s.dash.is_empty();
+                            if ui.checkbox(&mut d, tr("ui.dashes")).changed() { s.dash = if d { vec![s.width * 3., s.width * 2.] } else { vec![] } }
+                            for v in s.dash.iter_mut() { ui.add(egui::DragValue::new(v).range(0. ..=5000.).speed(0.2)); }
+                            if !s.profile.is_empty() && ui.button(tr("ui.uniform_width")).clicked() { s.profile.clear() }
+                        });
+                        let open = match &n.kind { Kind::Path(p) => p.iter().any(|p| !p.closed), Kind::Ellipse { arc: Some(a), .. } => a.mode == ArcMode::Open, Kind::Spiral { .. } => true, _ => false };
+                        if open {
+                            ui.horizontal(|ui| {
+                                ui.label(tr("ui.tips"));
+                                for (id, v) in [("p0", &mut s.start), ("p1", &mut s.end)] {
+                                    let t = Tip::ALL.iter().find(|t| Some(t.0) == *v).map_or("ui.none", |t| t.1);
+                                    egui::ComboBox::from_id_salt(id).width(76.).selected_text(tr(t)).show_ui(ui, |ui| {
+                                        ui.selectable_value(v, None, tr("ui.none"));
+                                        Tip::ALL.iter().for_each(|t| drop(ui.selectable_value(v, Some(t.0), tr(t.1))));
+                                    });
+                                }
+                                ui.add(egui::DragValue::new(&mut s.tip_size).range(0.2..=10.).speed(0.02).suffix("×")).on_hover_text(tr("ui.tip_size"));
+                            });
+                        }
+                    }
+                    Look::Fill { evenodd, .. } => drop(ui.checkbox(evenodd, tr("ui.even_odd_rule_holes"))),
+                }
+                ui.checkbox(&mut it.overprint, tr("ui.overprint")).on_hover_text(tr("ui.in_print_it_does_not_knock_out_the"));
+            });
+        }
+        if let Some((a, b)) = mv { if b < st.len() { st.swap(a, b); self.pn.item = Some(b) } }
+        if let Some(i) = del { st.remove(i); self.pn.item = None }
+        if st != n.style {
+            if self.t().sel.len() == 1 { let id = n.id; self.change(tr("ui.appearance"), |d| d.edit(id, |n| n.style = st)); }
+            else { self.edit_sel(tr("ui.appearance"), |x| if x.children().is_none() && !matches!(x.kind, Kind::Image(_)) { x.style = st.clone() }) }
+        }
+    }
+    // ---------- Effetti ----------
+    fn effects(&mut self, ui: &mut Ui) {
+        let Some(n) = self.first().cloned() else { ui.weak(tr("ui.select_an_object")); return };
+        let mut m = n.clone();
+        let mut add = None;
+        ui.menu_button(tr("ui.add_effect"), |ui| {
+            for e in effects_menu() { if ui.button(e.name()).clicked() { add = Some(e); ui.close_menu() } }
+            ui.separator();
+            if ui.button(tr("ui.3d_extrusion")).clicked() { m.extrude = Some(Extrude { depth: 40., rx: 22., ry: -30., rz: 0., persp: 800. }); ui.close_menu() }
+            if ui.button(tr("ui.2_5d_fold_with_back_side")).clicked() { m.fold = Some(Fold { pos: 0.7, angle: -45., back: Color::rgb8(240, 232, 215), shade: 0.35 }); ui.close_menu() }
+            if ui.button(tr("ui.shadow_drop")).clicked() { m.shadow = Some(Shadow::drop()); ui.close_menu() }
+            if ui.button(tr("ui.shadow_soft")).clicked() { m.shadow = Some(Shadow::soft()); ui.close_menu() }
+        });
+        ui.horizontal(|ui| { ui.label(tr("ui.blur")); ui.add(egui::DragValue::new(&mut m.blur).range(0. ..=500.).speed(0.1).max_decimals(1)) });
+        let mut del = None;
+        let head = |ui: &mut Ui, t: &str| { ui.add_space(2.); let mut x = false; ui.horizontal(|ui| { ui.strong(t); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| x = icons::button(ui, icons::TRASH, 18., false, tr("ui.delete")).clicked()) }); x };
+        for (i, e) in m.effects.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                if head(ui, e.name()) { del = Some(i) }
+                ui.horizontal(|ui| match e {
+                    Effect::Offset(v) | Effect::RoundCorners(v) => drop(num(ui, v, 0.2)),
+                    Effect::Twist(v) | Effect::Arc(v) => drop(ui.add(egui::DragValue::new(v).suffix("°"))),
+                    Effect::Roughen { size, detail, seed } => { ui.label(tr("ui.amount")); num(ui, size, 0.05); ui.label(tr("ui.step")); ui.add(egui::DragValue::new(detail).range(0.2..=500.).speed(0.1)); ui.label(tr("ui.seed")); ui.add(egui::DragValue::new(seed)); }
+                    Effect::ZigZag { size, period, smooth } => { num(ui, size, 0.1); ui.label(tr("ui.step")); ui.add(egui::DragValue::new(period).range(0.5..=5000.)); ui.checkbox(smooth, tr("ui.smooth")); }
+                    Effect::Wave { size, period } => { num(ui, size, 0.1); ui.label(tr("ui.step")); ui.add(egui::DragValue::new(period).range(0.5..=5000.)); }
+                    Effect::Mirror { vertical, gap } => { ui.checkbox(vertical, tr("ui.vertical")); ui.label(tr("ui.distance")); num(ui, gap, 0.2); }
+                    Effect::RepeatLinear { n, dx, dy } => { ui.label(tr("ui.copies")); ui.add(egui::DragValue::new(n).range(1..=2000)); ui.label("X"); num(ui, dx, 0.3); ui.label("Y"); num(ui, dy, 0.3); }
+                    Effect::RepeatRadial { n, radius } => { ui.label(tr("ui.copies")); ui.add(egui::DragValue::new(n).range(1..=2000)); ui.label(tr("ui.radius")); num(ui, radius, 0.3); }
+                    Effect::Perspective(q) => { ui.vertical(|ui| for (p, n) in q.iter_mut().zip([tr("ui.top_left"), tr("ui.top_right"), tr("ui.bottom_right"), tr("ui.bottom_left")]) { ui.horizontal(|ui| { ui.label(n); num(ui, &mut p.x, 0.3); num(ui, &mut p.y, 0.3) }); }); }
+                });
+            });
+        }
+        if let Some(i) = del { m.effects.remove(i); }
+        if let Some(mut e) = m.extrude.take() {
+            let x = head(ui, tr("ui.3d_extrusion"));
+            egui::Grid::new("3d").num_columns(4).show(ui, |ui| {
+                ui.label(tr("ui.depth")); ui.add(egui::DragValue::new(&mut e.depth).range(0. ..=5000.)); ui.label(tr("ui.perspective")); ui.add(egui::DragValue::new(&mut e.persp).range(0. ..=10000.).speed(5.)); ui.end_row();
+                ui.label(tr("ui.rotate_x")); ui.add(egui::DragValue::new(&mut e.rx).suffix("°")); ui.label(tr("ui.rotate_y")); ui.add(egui::DragValue::new(&mut e.ry).suffix("°")); ui.end_row();
+                ui.label(tr("ui.rotate_z")); ui.add(egui::DragValue::new(&mut e.rz).suffix("°")); ui.end_row();
+            });
+            if !x { m.extrude = Some(e) }
+        }
+        if let Some(mut f) = m.fold.take() {
+            let x = head(ui, tr("ui.2_5d_fold"));
+            ui.horizontal(|ui| { ui.label(tr("ui.position")); ui.add(egui::Slider::new(&mut f.pos, 0. ..=1.).show_value(false)); ui.label(tr("ui.back")); swatch(ui, &mut f.back) });
+            ui.horizontal(|ui| { ui.label(tr("ui.angle")); ui.add(egui::DragValue::new(&mut f.angle).suffix("°")); ui.label(tr("ui.shadow")); ui.add(egui::DragValue::new(&mut f.shade).range(0. ..=1.).speed(0.01)) });
+            if !x { m.fold = Some(f) }
+        }
+        if let Some(mut s) = m.shadow.take() {
+            let x = head(ui, tr("ui.shadow"));
+            ui.horizontal(|ui| for (soft, k) in [(false, "ui.shadow_kind_drop"), (true, "ui.shadow_kind_soft")] {
+                // passando da un tipo all'altro resta il colore scelto
+                if ui.selectable_label(s.soft == soft, tr(k)).clicked() && s.soft != soft { s = Shadow { color: s.color.clone(), ..if soft { Shadow::soft() } else { Shadow::drop() } } }
+            });
+            ui.horizontal(|ui| {
+                if !s.soft { ui.label("X"); num(ui, &mut s.dx, 0.2); ui.label("Y"); num(ui, &mut s.dy, 0.2); }
+                ui.label(tr(if s.soft { "ui.shadow_size" } else { "ui.soften" }));
+                ui.add(egui::DragValue::new(&mut s.blur).range(0. ..=500.).speed(0.1).max_decimals(1));
+                swatch(ui, &mut s.color);
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr("ui.opacity"));
+                let mut a = s.color.a * 100.;
+                if ui.add(egui::DragValue::new(&mut a).range(0. ..=100.).suffix("%").max_decimals(0)).changed() { s.color.a = a / 100. }
+                ui.label(tr("ui.shadow_spread")).on_hover_text(tr("ui.shadow_spread_hint"));
+                let mut p = s.spread * 100.;
+                if ui.add(egui::DragValue::new(&mut p).range(0. ..=95.).suffix("%").max_decimals(0)).changed() { s.spread = p / 100. }
+            });
+            if !x { m.shadow = Some(s) }
+        }
+        if m != n { let id = n.id; self.change(tr("ui.effects"), |d| d.edit(id, |n| *n = m)); }
+        if let Some(e) = add { self.add_effect(e) }
+    }
+    // ---------- Vincoli ----------
+    fn constraint_panel(&mut self, ui: &mut Ui) {
+        let p: Vec<PRef> = self.t().nsel.iter().map(|n| PRef { node: n.0, i: n.1 }).collect();
+        let circ: Vec<Id> = self.t().sel.iter().copied().filter(|i| matches!(self.t().doc.node(*i).map(|n| &n.kind), Some(Kind::Ellipse { .. }))).collect();
+        ui.weak(tr("ui.with_the_node_tool_a_select_points_in"));
+        ui.label(trf("ui.points_selected_circles", &[p.len().to_string(), circ.len().to_string()]));
+        let w = |r: &PRef| self.t().doc.world(r.node) * constraints::points(self.t().doc.node(r.node).unwrap())[r.i];
+        let line: Vec<PRef> = p.iter().copied().filter(|r| !circ.contains(&r.node)).collect();
+        let mut new: Vec<CKind> = vec![];
+        ui.horizontal_wrapped(|ui| {
+            let b = |ui: &mut Ui, on: bool, s: &str| ui.add_enabled(on, egui::Button::new(s)).clicked();
+            if b(ui, !p.is_empty(), tr("ui.fix_point")) { new.extend(p.iter().map(|r| CKind::Fixed(*r, w(r)))) }
+            if b(ui, p.len() >= 2, tr("ui.coincident")) { new.extend(p.windows(2).map(|q| CKind::Coincident(q[0], q[1]))) }
+            if b(ui, p.len() >= 2, tr("ui.horizontal")) { new.extend(p.windows(2).map(|q| CKind::Horizontal(q[0], q[1]))) }
+            if b(ui, p.len() >= 2, tr("ui.vertical")) { new.extend(p.windows(2).map(|q| CKind::Vertical(q[0], q[1]))) }
+            if b(ui, p.len() == 2, tr("ui.distance")) { new.push(CKind::Distance(p[0], p[1], (w(&p[0]) - w(&p[1])).hypot())) }
+            if b(ui, p.len() == 3, tr("ui.midpoint")) { new.push(CKind::Midpoint(p[0], p[1], p[2])) }
+            if b(ui, p.len() == 4, tr("ui.parallel")) { new.push(CKind::Parallel(p[0], p[1], p[2], p[3])) }
+            if b(ui, p.len() == 4, tr("ui.perpendicular")) { new.push(CKind::Perpendicular(p[0], p[1], p[2], p[3])) }
+            if b(ui, p.len() == 4, tr("ui.same_length")) { new.push(CKind::EqualLen(p[0], p[1], p[2], p[3])) }
+            if b(ui, p.len() == 4, tr("ui.angle")) {
+                let (u, v) = (w(&p[1]) - w(&p[0]), w(&p[3]) - w(&p[2]));
+                new.push(CKind::Angle(p[0], p[1], p[2], p[3], u.cross(v).atan2(u.dot(v)).to_degrees()));
+            }
+            if b(ui, line.len() == 2 && circ.len() == 1, tr("ui.tangent")) { new.push(CKind::Tangent(line[0], line[1], circ[0])) }
+            if b(ui, !circ.is_empty(), tr("ui.radius")) {
+                new.extend(circ.iter().filter_map(|i| if let Some(Kind::Ellipse { rx, .. }) = self.t().doc.node(*i).map(|n| &n.kind) { Some(CKind::Radius(*i, rx * self.t().doc.world(*i).determinant().abs().sqrt())) } else { None }));
+            }
+        });
+        if !new.is_empty() { self.change(tr("ui.add_constraint"), |d| d.constraints.extend(new.into_iter().map(|k| Constraint { id: new_id(), kind: k }))) }
+        ui.separator();
+        let cs = self.t().doc.constraints.clone();
+        let mut out = cs.clone();
+        let mut del = None;
+        for (i, c) in out.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let who: Vec<String> = { let mut v: Vec<Id> = c.kind.refs().iter().map(|r| r.node).collect(); v.dedup(); v.iter().filter_map(|i| self.t().doc.node(*i).map(|n| n.name.clone())).collect() };
+                if ui.add(egui::Label::new(format!("{}  ", c.kind.name())).sense(Sense::click())).on_hover_text(who.join(", ")).clicked() {
+                    let r = c.kind.refs();
+                    let t = self.tab();
+                    t.sel = r.iter().map(|r| r.node).collect();
+                    t.sel.dedup();
+                    t.nsel = r.iter().map(|r| (r.node, r.i)).collect();
+                    self.tool = Tool::Node;
+                }
+                if let CKind::Distance(_, _, v) | CKind::Radius(_, v) = &mut c.kind { ui.add(egui::DragValue::new(v).range(0. ..=100000.).speed(0.3).max_decimals(3)); }
+                if let CKind::Angle(.., v) = &mut c.kind { ui.add(egui::DragValue::new(v).suffix("°")); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if icons::button(ui, icons::TRASH, 18., false, tr("ui.delete_constraint")).clicked() { del = Some(i) });
+            });
+        }
+        if let Some(i) = del { out.remove(i); }
+        if out != cs { self.change(tr("ui.constraints"), |d| d.constraints = out) }
+        if cs.is_empty() { ui.weak(tr("ui.no_constraints_in_the_document")); }
+    }
+    // ---------- Livelli ----------
+    fn layers(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.add_space(6.);
+            if icons::button(ui, icons::PLUS, 22., false, tr("ui.new_layer")).clicked() {
+                let n = Node::group(&trf("ui.layer_n", &[format!("{}", self.t().doc.layers.len() + 1)]), vec![], true);
+                let id = n.id;
+                self.change(tr("ui.new_layer"), |d| d.layers.push(n.into()));
+                self.tab().layer = id;
+            }
+            if icons::button(ui, icons::FOLDER, 22., false, tr("ui.group_the_selection")).clicked() { self.act(tr("ui.group"), |d, s| ops::group(d, s, false).map(|i| vec![i])) }
+            if icons::button(ui, icons::UP, 22., false, tr("ui.bring_forward")).clicked() { self.act(tr("ui.order"), |d, s| { ops::order(d, s, 2); None }) }
+            if icons::button(ui, icons::DOWN, 22., false, tr("ui.send_backward")).clicked() { self.act(tr("ui.order"), |d, s| { ops::order(d, s, 1); None }) }
+            if icons::button(ui, icons::TRASH, 22., false, tr("ui.delete_the_selection")).clicked() {
+                if self.t().sel.is_empty() { let l = self.t().layer; self.change(tr("ui.delete_layer"), |d| ops::delete(d, &[l])) } else { self.act(tr("ui.delete"), |d, s| { ops::delete(d, s); Some(vec![]) }) }
+            }
+        });
+        let mut rows: Vec<(Arc<Node>, usize)> = vec![];
+        fn rec(v: &[Arc<Node>], d: usize, c: &std::collections::HashSet<Id>, o: &mut Vec<(Arc<Node>, usize)>) {
+            for n in v.iter().rev() {
+                o.push((n.clone(), d));
+                if let (Some(k), false) = (n.children(), c.contains(&n.id)) { rec(k, d + 1, c, o) }
+            }
+        }
+        rec(&self.t().doc.layers, 0, &self.pn.closed, &mut rows);
+        let h = 24.;
+        let mut drop_at: Option<(Id, u8)> = None;
+        let released = ui.input(|i| i.pointer.any_released());
+        ui.spacing_mut().item_spacing.y = 1.;
+        egui::ScrollArea::vertical().id_salt("livelli").auto_shrink(false).show_rows(ui, h, rows.len(), |ui, range| for (n, depth) in &rows[range] {
+            let id = n.id;
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click_and_drag());
+            let t = self.t();
+            let on = t.sel.contains(&id) || (n.is_layer() && t.sel.is_empty() && t.layer == id);
+            let p = ui.painter().clone();
+            p.rect_filled(r, 0., if on { Color32::from_rgb(44, 82, 130) } else if resp.hovered() { Color32::from_gray(70) } else { Color32::from_gray(if n.is_layer() { 62 } else { 56 }) });
+            let cell = |x: f32, k: &str| { let b = egui::Rect::from_min_size(pos2(x, r.min.y), vec2(20., h)); (b, ui.interact(b, ui.id().with((id, k)), Sense::click())) };
+            let (eb, er) = cell(r.min.x + 4., "occhio");
+            if n.visible { icons::draw(&p, eb.shrink2(vec2(2., 4.)), icons::EYE, Color32::from_gray(200)) }
+            let (lb, lr) = cell(r.min.x + 25., "lucchetto");
+            if n.locked { icons::draw(&p, lb.shrink2(vec2(3., 5.)), icons::LOCK, Color32::from_gray(220)) } else if resp.hovered() || lr.hovered() { icons::draw(&p, lb.shrink2(vec2(3., 5.)), icons::LOCK, Color32::from_gray(100)) }
+            let x = r.min.x + 48. + *depth as f32 * 13.;
+            if n.children().is_some() {
+                let (b, a) = cell(x, "apri");
+                let cl = self.pn.closed.contains(&id);
+                icons::draw(&p, b.shrink2(vec2(3., 5.)), if cl { icons::RIGHT } else { icons::DOWN }, Color32::from_gray(190));
+                if a.clicked() { if cl { self.pn.closed.remove(&id); } else { self.pn.closed.insert(id); } }
+            } else {
+                let b = egui::Rect::from_min_size(pos2(x + 3., r.min.y + 5.), vec2(14., 14.));
+                match n.style.iter().rev().find(|s| s.visible) {
+                    Some(s) => { p.rect(b, 2., c32(&self.t().doc.sign(s.paint())), Line::new(1_f32, Color32::from_gray(35)), StrokeKind::Middle); }
+                    None => { p.rect_stroke(b, 2., Line::new(1_f32, Color32::from_gray(120)), StrokeKind::Middle); }
+                }
+            }
+            if er.clicked() { self.change(tr("ui.visibility"), |d| d.edit(id, |n| n.visible = !n.visible)); }
+            if lr.clicked() { self.change(tr("ui.lock"), |d| d.edit(id, |n| n.locked = !n.locked)); }
+            if let Some((_, s)) = self.pn.rename.as_mut().filter(|x| x.0 == id) {
+                let e = ui.put(egui::Rect::from_min_max(pos2(x + 20., r.min.y + 1.), r.max), egui::TextEdit::singleline(s));
+                e.request_focus();
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) || (e.lost_focus() || ui.input(|i| i.pointer.any_pressed()) && !e.hovered()) {
+                    let s = s.clone();
+                    self.pn.rename = None;
+                    if !s.trim().is_empty() && s != n.name { self.change(tr("ui.rename"), |d| d.edit(id, |n| n.name = s)); }
+                }
+            } else {
+                let c = Color32::from_gray(if n.visible { 225 } else { 130 });
+                let g = p.layout(n.name.lines().next().unwrap_or("").chars().take(60).collect(), FontId::proportional(12.), c, f32::INFINITY);
+                p.with_clip_rect(r).galley(pos2(x + 22., r.center().y - g.size().y / 2.), g, c);
+                if resp.double_clicked() { self.pn.rename = Some((id, n.name.clone())) } else if resp.clicked() {
+                    let m = ui.input(|i| i.modifiers);
+                    let layer = n.is_layer();
+                    let par = std::iter::successors(Some(id), |i| self.t().doc.parent(*i)).last();
+                    let t = self.tab();
+                    if let Some(l) = par { t.layer = l }
+                    if !(m.command || m.shift) { t.nsel.clear() }
+                    if layer { t.sel.clear() } else if m.command || m.shift { if t.sel.contains(&id) { t.sel.retain(|i| *i != id) } else { t.sel.push(id) } } else { t.sel = vec![id] }
+                    self.pn.item = None;
+                }
+            }
+            if resp.drag_started() { self.pn.drag = Some(id) }
+            if let (Some(d), Some(q)) = (self.pn.drag, ui.input(|i| i.pointer.latest_pos())) {
+                if d != id && r.contains(q) {
+                    let f = (q.y - r.min.y) / h;
+                    let into = n.children().is_some() && (0.25..0.75).contains(&f) || n.is_layer();
+                    let k = if into { 1 } else if f < 0.5 { 0 } else { 2 };
+                    let l = Line::new(2_f32, Color32::WHITE);
+                    match k { 1 => p.rect_stroke(r.shrink(1.), 2., l, StrokeKind::Middle), 0 => p.line_segment([r.left_top(), r.right_top()], l), _ => p.line_segment([r.left_bottom(), r.right_bottom()], l) };
+                    drop_at = Some((id, k));
+                }
+            }
+        });
+        if released {
+            if let (Some(d), Some((to, k))) = (self.pn.drag, drop_at) { self.move_node(d, to, k) }
+            self.pn.drag = None;
+        }
+    }
+    fn move_node(&mut self, id: Id, to: Id, how: u8) {
+        let d = &self.t().doc;
+        let layer = d.node(id).is_some_and(|n| n.is_layer());
+        // non dentro sé stesso; i livelli si ordinano solo fra loro
+        if std::iter::successors(Some(to), |i| d.parent(*i)).any(|i| i == id) { return }
+        if layer && !d.layers.iter().any(|l| l.id == to) { return }
+        self.change(tr("ui.reorder"), |d| {
+            let w = d.world(id);
+            let Some(n) = d.remove(id) else { return };
+            if layer { d.siblings(to, |v, i| v.insert(i + 1, n)); return }
+            let mut n = (*n).clone();
+            let pw = if how == 1 { d.world(to) } else { d.parent_world(to) };
+            n.xf = pw.inverse() * w;
+            if how == 1 { d.edit(to, |g| if let Some(c) = g.children_mut() { c.push(n.into()) }); } else {
+                // l'elenco mostra in alto ciò che sta davanti
+                d.siblings(to, |v, i| v.insert(if how == 0 { i + 1 } else { i }, n.into()));
+            }
+        });
+    }
+    // ---------- Versioni ----------
+    fn versions(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let e = ui.add(egui::TextEdit::singleline(&mut self.pn.msg).hint_text(tr("ui.describe_this_version")).desired_width(ui.available_width() - 78.));
+            if ui.button(tr("ui.commit")).clicked() || e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let m = if self.pn.msg.trim().is_empty() { tr("ui.no_description").into() } else { std::mem::take(&mut self.pn.msg) };
+                let t = self.tab();
+                t.repo.commit(&t.doc, &m, None);
+                t.dirty = true;
+                t.diff = None;
+                self.say(tr("ui.version_recorded"));
+            }
+        });
+        let br = self.t().repo.branches.clone();
+        let cur = self.t().repo.cur;
+        let (mut go, mut merge) = (None, None);
+        ui.horizontal(|ui| {
+            ui.label(tr("ui.branch"));
+            egui::ComboBox::from_id_salt("ramo").width(110.).selected_text(&br[cur].0).show_ui(ui, |ui| for (i, b) in br.iter().enumerate() { if ui.selectable_label(i == cur, &b.0).clicked() { go = Some(i) } });
+            ui.add(egui::TextEdit::singleline(&mut self.pn.branch).hint_text(tr("ui.new_branch")).desired_width(76.));
+            if ui.button(tr("ui.create")).clicked() && !self.pn.branch.trim().is_empty() {
+                let n = std::mem::take(&mut self.pn.branch);
+                let r = &mut self.tab().repo;
+                let h = r.branches[r.cur].1;
+                r.branches.push((n, h));
+                r.cur = r.branches.len() - 1;
+                self.tab().dirty = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            if br.len() > 1 { ui.menu_button(tr("ui.merge_into_this_branch"), |ui| for (i, b) in br.iter().enumerate().filter(|b| b.0 != cur) { if ui.button(&b.0).clicked() { merge = Some(i); ui.close_menu() } }); }
+            if ui.button(tr("ui.import_from_another_copy")).on_hover_text(tr("ui.brings_in_the_history_of_a_copy_of_this")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter(tr("ui.vezeria_svg"), &["svg"]).pick_file() {
+                    match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| crate::svg_out::restore(&s)) {
+                        Ok(Some(pr)) => {
+                            let n = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                            let k = self.tab().repo.import(&pr.repo, &n);
+                            self.tab().dirty |= k.is_some();
+                            self.say(if k.is_some() { trf("ui.imported_as_branch_you_can_merge_it_now", &[n.to_string()]) } else { tr("ui.that_copy_has_no_recorded_versions").into() });
+                        }
+                        _ => self.say(tr("ui.the_file_contains_no_vezeria_data")),
+                    }
+                }
+            }
+        });
+        if let Some(i) = go.filter(|i| *i != cur) {
+            if self.save_state(tr("ui.before_switching_branch")) {}
+            self.tab().repo.cur = i;
+            if let Some(d) = self.t().repo.head().map(|c| c.doc.clone()) { self.change(tr("ui.switch_branch"), |x| *x = d) }
+        }
+        if let Some(i) = merge { self.merge(i, false) }
+        if !self.pn.conflicts.is_empty() {
+            ui.colored_label(Color32::from_rgb(255, 180, 80), trf("ui.conflicts_your_version_was_kept", &[self.pn.conflicts.len().to_string()]));
+            self.pn.conflicts.iter().take(6).for_each(|c| drop(ui.small(c)));
+            if ui.button(tr("ui.ok")).clicked() { self.pn.conflicts.clear() }
+        }
+        if let Some((m, _, df)) = &self.t().diff {
+            ui.separator();
+            ui.strong(trf("ui.differences_from", &[m.to_string()]));
+            let mut pick = None;
+            for (id, n, c) in df {
+                let (s, k) = match c { Change::Added => (tr("ui.diff_added"), Color32::from_rgb(90, 210, 110)), Change::Removed => (tr("ui.diff_deleted"), Color32::from_rgb(240, 100, 100)), Change::Modified => (tr("ui.diff_modified"), Color32::from_rgb(250, 190, 60)) };
+                if ui.add(egui::Label::new(RichText::new(format!("{n}: {s}")).color(k)).sense(Sense::click())).clicked() { pick = Some(*id) }
+            }
+            if df.is_empty() { ui.weak(tr("ui.no_differences")); }
+            if ui.button(tr("ui.close_comparison")).clicked() { self.tab().diff = None }
+            if let Some(i) = pick.filter(|i| self.t().doc.node(*i).is_some()) { self.tab().sel = vec![i] }
+        }
+        ui.separator();
+        let cs: Vec<(Id, String, u64, usize)> = self.t().repo.commits.iter().rev().map(|c| (c.id, c.msg.clone(), c.time, c.parents.len())).collect();
+        if cs.is_empty() { ui.weak(tr("ui.no_recorded_versions_versions_are")); }
+        for (id, m, t, np) in cs {
+            let heads: Vec<&str> = br.iter().filter(|b| b.1 == Some(id)).map(|b| b.0.as_str()).collect();
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(10., 14.), Sense::hover());
+                ui.painter().circle_filled(r.center(), if np > 1 { 5. } else { 3.5 }, if heads.is_empty() { Color32::from_gray(150) } else { Color32::from_rgb(90, 170, 255) });
+                ui.add(egui::Label::new(if heads.is_empty() { m.clone() } else { format!("{m}  [{}]", heads.join(", ")) }).truncate()).on_hover_text(when(t));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(16.);
+                ui.small(when(t));
+                if ui.small_button(tr("ui.compare")).clicked() { let d = self.t().repo.get(id).unwrap().doc.clone(); let df = vcs::diff(&d, &self.t().doc); self.tab().diff = Some((m.clone(), d, df)) }
+                if ui.small_button(tr("ui.restore")).clicked() { let d = self.t().repo.get(id).unwrap().doc.clone(); self.change(tr("ui.restore_version"), |x| *x = d) }
+            });
+        }
+    }
+    fn save_state(&mut self, m: &str) -> bool {
+        let t = self.tab();
+        let changed = t.repo.head().is_none_or(|h| h.doc != t.doc);
+        if changed { t.repo.commit(&t.doc, m, None); t.dirty = true }
+        changed
+    }
+    fn merge(&mut self, i: usize, theirs: bool) {
+        self.save_state(tr("ui.before_merging"));
+        let r = &self.t().repo;
+        let (name, h) = r.branches[i].clone();
+        let (Some(their), Some(ours)) = (h, r.branches[r.cur].1) else { return self.say(tr("ui.the_branch_has_no_versions")) };
+        let Some(b) = r.base(ours, their) else { return self.say(tr("ui.the_two_branches_share_no_common_origin")) };
+        if b == their { return self.say(tr("ui.this_branch_already_contains_those")) }
+        match vcs::merge3(&r.get(b).unwrap().doc, &r.get(ours).unwrap().doc, &r.get(their).unwrap().doc, theirs) {
+            Ok((d, cf)) => {
+                self.change(tr("ui.merge_branch"), |x| *x = d);
+                let t = self.tab();
+                t.repo.commit(&t.doc, &trf("ui.merge_of", &[name.to_string()]), Some(their));
+                self.pn.conflicts = cf;
+                self.say(tr("ui.branches_merged"));
+            }
+            Err(e) => self.say(e),
+        }
+    }
+    fn boards(&mut self, ui: &mut Ui) {
+        let b = self.t().doc.boards.clone();
+        let mut o = b.clone();
+        let mut del = None;
+        for (i, a) in o.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut a.name).desired_width(96.));
+                let (mut w, mut h) = (a.rect.width(), a.rect.height());
+                let c = ui.add(egui::DragValue::new(&mut w).range(1. ..=100000.).max_decimals(1)).changed() | ui.add(egui::DragValue::new(&mut h).range(1. ..=100000.).max_decimals(1)).changed();
+                if c { a.rect = Rect::new(a.rect.x0, a.rect.y0, a.rect.x0 + w, a.rect.y0 + h) }
+                if b.len() > 1 && icons::button(ui, icons::TRASH, 18., false, tr("ui.delete_artboard")).clicked() { del = Some(i) }
+            });
+        }
+        if let Some(i) = del { o.remove(i); }
+        if ui.button(tr("ui.new_artboard")).clicked() {
+            let l = o.iter().map(|b| b.rect).reduce(|a, b| a.union(b)).unwrap_or_default();
+            let s = o.last().map(|b| b.rect.size()).unwrap_or(kurbo::Size::new(800., 600.));
+            o.push(Artboard { name: trf("ui.artboard_n", &[format!("{}", o.len() + 1)]), rect: Rect::from_origin_size((l.x1 + 60., l.y0), s) });
+        }
+        if o != b { self.change(tr("ui.artboards"), |d| d.boards = o) }
+        if ui.button(tr("ui.page_resize")).clicked() { self.open_page_size() }
+        if ui.button(tr("ui.page_to_drawing")).clicked() { self.fit_page(false) }
+    }
+    // ---------- Foglio di calcolo ----------
+    fn sheet_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| { ui.strong(tr("ui.spreadsheet")); ui.weak(tr("ui.formula_help")); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.button(tr("ui.close")).clicked() { self.pn.bottom = None }) });
+        ui.separator();
+        if let Some(n) = self.pn.next.take() { ui.memory_mut(|m| m.request_focus(egui::Id::new(("cella", n.0, n.1)))) }
+        let sh = self.t().doc.sheet.clone();
+        let mut out = sh.clone();
+        ui.horizontal_top(|ui| {
+            let w = ui.available_width();
+            ui.allocate_ui(vec2(w * 0.62, ui.available_height()), |ui| egui::ScrollArea::both().id_salt("celle").auto_shrink(false).show(ui, |ui| {
+                let mut cache = Default::default();
+                egui::Grid::new("foglio").spacing([2., 2.]).min_col_width(26.).show(ui, |ui| {
+                    ui.label("");
+                    for c in 0..8u8 { ui.vertical_centered(|ui| ui.weak(((b'A' + c) as char).to_string())); }
+                    ui.end_row();
+                    let rows = sh.cells.keys().filter_map(|k| sheet::parse_cell(k)).map(|c| c.1 + 1).max().unwrap_or(0);
+                    for r in 0..(rows + 10).clamp(40, 999) {
+                        // le righe fuori vista occupano solo il loro spazio
+                        let top = ui.cursor().min.y;
+                        if r > 0 && (top > ui.clip_rect().max.y + 40. || top < ui.clip_rect().min.y - 40.) && self.pn.cell.as_ref().and_then(|c| sheet::parse_cell(c)).is_none_or(|c| c.1 != r) {
+                            ui.allocate_space(vec2(1., 20.));
+                            ui.end_row();
+                            continue;
+                        }
+                        ui.weak(format!("{}", r + 1));
+                        for c in 0..8 {
+                            let k = sheet::cell_name(c, r);
+                            let editing = self.pn.cell.as_deref() == Some(&k);
+                            let v = sh.get(&k, &mut cache, 0);
+                            let mut s = if editing { sh.cells.get(&k).cloned().unwrap_or_default() } else { v.show() };
+                            let mut e = egui::TextEdit::singleline(&mut s).id(egui::Id::new(("cella", c, r))).desired_width(74.).min_size(vec2(74., 18.));
+                            if let sheet::Val::Err(_) = v { if !editing { e = e.text_color(Color32::from_rgb(255, 120, 120)) } }
+                            // un blocco copiato da Excel o da Fogli Google si distribuisce sulle celle
+                            let block = if ui.memory(|m| m.has_focus(egui::Id::new(("cella", c, r)))) { ui.input_mut(|i| { let k = i.events.iter().position(|e| matches!(e, egui::Event::Paste(s) if s.trim_end().contains(['\t', '\n'])))?; if let egui::Event::Paste(s) = i.events.remove(k) { Some(s) } else { None } }) } else { None };
+                            if let Some(b) = block {
+                                for (j, l) in b.trim_end().lines().enumerate() { for (i, s) in l.split('\t').enumerate() {
+                                    if c + i < 26 && r + j < 999 { let k = sheet::cell_name(c + i, r + j); if s.trim().is_empty() { out.cells.remove(&k); } else { out.cells.insert(k, s.trim().into()); } }
+                                } }
+                            }
+                            let resp = ui.add(e);
+                            if resp.gained_focus() { self.pn.cell = Some(k.clone()) }
+                            if resp.changed() && editing { if s.is_empty() { out.cells.remove(&k); } else { out.cells.insert(k.clone(), s); } }
+                            if resp.lost_focus() {
+                                if editing { self.pn.cell = None }
+                                if ui.input(|i| i.key_pressed(egui::Key::Enter)) { self.pn.next = Some((c, r + 1)) }
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            }));
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.strong(tr("ui.link_to_properties"));
+                match self.first().map(|n| (n.id, n.name.clone())) {
+                    Some((id, n)) => {
+                        ui.label(trf("ui.object_named", &[n.to_string()]));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("prop").selected_text(self.pn.prop.name()).show_ui(ui, |ui| Prop::ALL.iter().for_each(|p| drop(ui.selectable_value(&mut self.pn.prop, p.0, tr(p.1)))));
+                            ui.label("=");
+                            ui.add(egui::TextEdit::singleline(&mut self.pn.expr).hint_text("A1*2").desired_width(90.));
+                            if ui.button(tr("ui.link")).clicked() && !self.pn.expr.trim().is_empty() {
+                                out.binds.retain(|b| !(b.node == id && b.prop == self.pn.prop));
+                                out.binds.push(Bind { node: id, prop: self.pn.prop, expr: self.pn.expr.trim().into() });
+                            }
+                        });
+                    }
+                    None => drop(ui.weak(tr("ui.select_an_object_to_link"))),
+                }
+                ui.separator();
+                let mut del = None;
+                egui::ScrollArea::vertical().id_salt("legami").show(ui, |ui| for (i, b) in out.binds.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        let n = self.t().doc.node(b.node).map(|n| n.name.clone()).unwrap_or(tr("ui.deleted_object").into());
+                        if ui.add(egui::Label::new(format!("{n}: {}", b.prop.name())).sense(Sense::click())).clicked() { let k = b.node; self.tab().sel = vec![k] }
+                        ui.add(egui::TextEdit::singleline(&mut b.expr).desired_width(90.));
+                        if icons::button(ui, icons::TRASH, 18., false, tr("ui.unlink")).clicked() { del = Some(i) }
+                    });
+                });
+                if let Some(i) = del { out.binds.remove(i); }
+            });
+        });
+        if out != sh { self.change(tr("ui.spreadsheet"), |d| d.sheet = out) }
+    }
+    // ---------- Grafo ----------
+    fn graph_panel(&mut self, ui: &mut Ui) {
+        let sel = self.first().and_then(|n| if let Kind::Graph(g) = &n.kind { Some((n.id, g.clone())) } else { None });
+        let mut add = None;
+        ui.horizontal(|ui| {
+            ui.strong(tr("ui.procedural_nodes"));
+            if sel.is_some() {
+                ui.menu_button(tr("ui.add_graph_node"), |ui| nodes::SPECS.iter().skip(1).for_each(|s| if ui.button(tr(s.name)).clicked() { add = Some(s.op); ui.close_menu() }));
+                ui.weak(tr("ui.drag_from_an_output_right_to_an_input"));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.button(tr("ui.close")).clicked() { self.pn.bottom = None });
+        });
+        let Some((id, old)) = sel else { ui.weak(tr("ui.select_a_graph_or_create_one_with")); return };
+        let mut g = old.clone();
+        let (r, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let p = ui.painter_at(r);
+        p.rect_filled(r, 0., Color32::from_gray(40));
+        if bg.dragged() { self.pn.gpan += bg.drag_delta() }
+        if bg.clicked() { self.pn.gsel = None }
+        let o = r.min + self.pn.gpan;
+        if let Some(op) = add {
+            let c = r.center() - o;
+            let n = GNode::new(op, [c.x - 80., c.y - 40.]);
+            self.pn.gsel = Some(n.id);
+            g.nodes.push(n);
+        }
+        const W: f32 = 178.;
+        const H: f32 = 21.;
+        let rect = |n: &GNode| egui::Rect::from_min_size(o + vec2(n.pos[0], n.pos[1]), vec2(W, 26. + H * (n.geo_in.len() + n.vals.len() + (n.op == GOp::Object) as usize) as f32 + 4.));
+        let outp = |n: &GNode| rect(n).right_top() + vec2(0., 12.);
+        let inp = |n: &GNode, i: usize| rect(n).left_top() + vec2(0., 26. + H * (i as f32 + 0.5));
+        let (geo_c, num_c) = (Color32::from_rgb(80, 200, 170), Color32::from_rgb(235, 180, 70));
+        let wire = |a: egui::Pos2, b: egui::Pos2, c: Color32| {
+            let k = ((b.x - a.x).abs() * 0.5).max(30.);
+            p.add(egui::epaint::CubicBezierShape::from_points_stroke([a, a + vec2(k, 0.), b - vec2(k, 0.), b], false, Color32::TRANSPARENT, Line::new(2_f32, c)));
+        };
+        for n in &g.nodes {
+            for (i, f) in n.geo_in.iter().chain(&n.num_in).enumerate() {
+                if let Some(s) = f.and_then(|f| g.get(f)) { wire(outp(s), inp(n, i), if i < n.geo_in.len() { geo_c } else { num_c }) }
+            }
+        }
+        let ptr = ui.input(|i| i.pointer.latest_pos());
+        let mut del = None;
+        let mut link: Option<(Id, usize)> = None;
+        let mut unlink = None;
+        let doc_ids: Vec<(Id, String)> = self.t().sel.first().map(|_| self.t().doc.walk().iter().filter(|n| n.0.base_path().is_some() || matches!(n.0.kind, Kind::Text(_))).map(|n| (n.0.id, n.0.name.clone())).collect()).unwrap_or_default();
+        for k in 0..g.nodes.len() {
+            let n = &mut g.nodes[k];
+            let sp = nodes::spec(n.op);
+            let b = rect(n);
+            if !r.expand(300.).intersects(b) { continue }
+            let hd = egui::Rect::from_min_size(b.min, vec2(W, 24.));
+            let resp = ui.interact(hd.intersect(r), ui.id().with(("nodo", n.id)), Sense::click_and_drag());
+            if resp.dragged() { n.pos[0] += resp.drag_delta().x; n.pos[1] += resp.drag_delta().y }
+            if resp.clicked() || resp.drag_started() { self.pn.gsel = Some(n.id) }
+            let on = self.pn.gsel == Some(n.id);
+            p.rect(b, 5., Color32::from_gray(62), Line::new(if on { 2. } else { 1_f32 }, if on { Color32::from_rgb(90, 160, 255) } else { Color32::from_gray(28) }), StrokeKind::Middle);
+            p.rect_filled(hd, 5., if sp.out_num { Color32::from_rgb(120, 88, 30) } else if n.op == GOp::Output { Color32::from_rgb(130, 50, 60) } else { Color32::from_rgb(36, 98, 86) });
+            p.with_clip_rect(hd.intersect(r)).text(hd.left_center() + vec2(10., 0.), Align2::LEFT_CENTER, tr(sp.name), FontId::proportional(12.), Color32::WHITE);
+            if n.op != GOp::Output {
+                let q = hd.right_top() + vec2(0., 12.);
+                let resp = ui.interact(egui::Rect::from_center_size(q, vec2(18., 18.)).intersect(r), ui.id().with(("uscita", n.id)), Sense::drag());
+                p.circle_filled(q, 5., if sp.out_num { num_c } else { geo_c });
+                if resp.drag_started() { self.pn.wire = Some((n.id, sp.out_num)) }
+            }
+            let ng = n.geo_in.len();
+            for i in 0..ng + n.vals.len() {
+                let q = b.left_top() + vec2(0., 26. + H * (i as f32 + 0.5));
+                let is_geo = i < ng;
+                p.circle_filled(q, 4.5, if is_geo { geo_c } else { num_c });
+                let s = ui.interact(egui::Rect::from_center_size(q, vec2(16., 16.)).intersect(r), ui.id().with(("ingresso", n.id, i)), Sense::click());
+                if s.clicked() { unlink = Some((n.id, i)) }
+                if self.pn.wire.is_some_and(|w| w.1 != is_geo) && ptr.is_some_and(|m| m.distance(q) < 14.) { link = Some((n.id, i)); p.circle_stroke(q, 8., Line::new(2_f32, Color32::WHITE)); }
+                p.text(q + vec2(10., 0.), Align2::LEFT_CENTER, tr(if is_geo { sp.geo[i] } else { sp.num[i - ng].0 }), FontId::proportional(11.), Color32::from_gray(210));
+                if !is_geo && n.num_in[i - ng].is_none() {
+                    let vr = egui::Rect::from_min_size(pos2(b.max.x - 70., q.y - 9.), vec2(62., 18.));
+                    if r.contains_rect(vr) {
+                        let v = &mut n.vals[i - ng];
+                        let opt: Vec<&str> = match (n.op, sp.num[i - ng].0) { (GOp::Boolean, _) => vec![tr("ui.union"), tr("ui.difference"), tr("ui.intersect_short"), tr("ui.exclude_short")], (GOp::Math, "node.operation") => vec!["A + B", "A - B", "A x B", "A / B", tr("ui.sin_a_x_b")], _ => vec![] };
+                        if opt.is_empty() { ui.put(vr, egui::DragValue::new(v).speed(0.4).max_decimals(2)); } else {
+                            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(vr.expand2(vec2(14., 0.)).translate(vec2(-14., 0.))));
+                            let k = (*v as usize).min(opt.len() - 1);
+                            egui::ComboBox::from_id_salt(("op", n.id)).width(76.).selected_text(opt[k]).show_ui(&mut c, |ui| for (j, o) in opt.iter().enumerate() { if ui.selectable_label(j == k, *o).clicked() { *v = j as f64 } });
+                        }
+                    }
+                }
+            }
+            if n.op == GOp::Object {
+                let vr = egui::Rect::from_min_size(b.min + vec2(8., 27.), vec2(W - 16., 20.));
+                if r.contains_rect(vr) {
+                    let cur = n.object.and_then(|i| doc_ids.iter().find(|d| d.0 == i)).map(|d| d.1.clone()).unwrap_or(tr("ui.choose_object").into());
+                    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(vr));
+                    egui::ComboBox::from_id_salt(("ogg", n.id)).width(W - 24.).selected_text(cur).show_ui(&mut c, |ui| doc_ids.iter().filter(|d| d.0 != id).for_each(|d| drop(ui.selectable_value(&mut n.object, Some(d.0), &d.1))));
+                }
+            }
+            if on && n.op != GOp::Output && !ui.ctx().wants_keyboard_input() && bg.contains_pointer() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) { del = Some(n.id) }
+            resp.context_menu(|ui| if n.op != GOp::Output && ui.button(tr("ui.delete_node")).clicked() { del = Some(n.id); ui.close_menu() });
+        }
+        if let (Some((f, num)), Some(m)) = (self.pn.wire, ptr) {
+            if let Some(n) = g.get(f) { wire(outp(n), m, if num { num_c } else { geo_c }) }
+        }
+        let mut msg = None;
+        if ui.input(|i| i.pointer.any_released()) {
+            if let (Some((f, _)), Some((t, i))) = (self.pn.wire, link) {
+                if g.cycle(f, t) { msg = Some(tr("ui.circular_connection_not_allowed")) } else if let Some(n) = g.nodes.iter_mut().find(|n| n.id == t) {
+                    let ng = n.geo_in.len();
+                    if i < ng { n.geo_in[i] = Some(f) } else { n.num_in[i - ng] = Some(f) }
+                }
+            }
+            self.pn.wire = None;
+        }
+        if let Some((t, i)) = unlink { if let Some(n) = g.nodes.iter_mut().find(|n| n.id == t) { let ng = n.geo_in.len(); if i < ng { n.geo_in[i] = None } else { n.num_in[i - ng] = None } } }
+        if let Some(d) = del {
+            g.nodes.retain(|n| n.id != d);
+            g.nodes.iter_mut().for_each(|n| n.geo_in.iter_mut().chain(n.num_in.iter_mut()).filter(|x| **x == Some(d)).for_each(|x| *x = None));
+        }
+        if let Some(m) = msg { self.say(m) }
+        if g != old { self.change(tr("ui.graph"), |d| d.edit(id, |n| n.kind = Kind::Graph(g))); }
+        let _ = Vec2::ZERO;
+    }
+}
+/// Scelta della direzione di scrittura.
+pub fn dir_buttons(ui: &mut Ui, d: &mut Dir) {
+    for (v, s, h) in [(Dir::Horizontal, "ui.text_horizontal", "ui.text_horizontal_hint"), (Dir::Rl, "ui.text_vertical", "ui.text_vertical_hint"), (Dir::Lr, "ui.text_vertical_lr", "ui.text_vertical_lr_hint")] {
+        ui.selectable_value(d, v, tr(s)).on_hover_text(tr(h));
+    }
+}

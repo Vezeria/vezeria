@@ -1,0 +1,11 @@
+name: Idea
+description: Suggest a feature or an improvement
+labels: [idea]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like to do?
+      description: Describe the task, not only the button. If another program does it well, say which one.
+    validations:
+      required: true

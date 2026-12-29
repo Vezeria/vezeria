@@ -1,0 +1,79 @@
+# Builds the files people download.
+# - Run it by hand (Actions > Release > Run workflow) to get test builds without publishing anything.
+# - Push a tag such as v0.1.0 to also prepare a draft release, which you then review and publish.
+name: Release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, name: vezeria-windows-x64 }
+          - { os: macos-15, name: vezeria-macos-arm64 }
+          - { os: macos-15-intel, name: vezeria-macos-x64 }
+          - { os: ubuntu-24.04, name: vezeria-linux-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: ${{ matrix.name }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      # no H.264 decoder in the downloads: see [features] in Cargo.toml
+      - name: Build
+        env:
+          # the Windows program must not need the Visual C++ runtime
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked --no-default-features
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p "$NAME" out
+          cp target/release/vezeria.exe LICENSE THIRD_PARTY_NOTICES.html README.md "$NAME/"
+          7z a "out/$NAME.zip" "$NAME"
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p out
+          bash packaging/macos/bundle.sh target/release/vezeria "$NAME"
+          ditto -c -k --keepParent "$NAME" "out/$NAME.zip"
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$NAME" out
+          cp target/release/vezeria LICENSE THIRD_PARTY_NOTICES.html README.md packaging/linux/vezeria.desktop "$NAME/"
+          cp assets/icona.svg "$NAME/vezeria.svg"
+          tar czf "out/$NAME.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Prepare a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd files && sha256sum * > SHA256SUMS.txt)
+          gh release create "$TAG" files/* --draft --title "Vezeria ${TAG#v}" --notes-file packaging/release-notes.md

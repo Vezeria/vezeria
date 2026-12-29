@@ -1,0 +1,23 @@
+name: An SVG file looks wrong
+description: A file opens incorrectly, loses something, or breaks when you edit it
+labels: [svg]
+body:
+  - type: textarea
+    id: file
+    attributes:
+      label: The file
+      description: Drag the SVG here inside a .zip. This page is public, so do not attach files you cannot share.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What is wrong?
+      description: A screenshot of Vezeria next to a browser is ideal.
+    validations:
+      required: true
+  - type: input
+    id: origin
+    attributes:
+      label: Program that made the file
+      placeholder: Illustrator, Figma, Inkscape...

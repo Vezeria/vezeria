@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Vezeria
+Comment=SVG editor
+Comment[it]=Editor SVG
+Exec=vezeria %F
+Icon=vezeria
+Terminal=false
+Categories=Graphics;VectorGraphics;2DGraphics;
+MimeType=image/svg+xml;image/svg+xml-compressed;

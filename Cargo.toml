@@ -1,0 +1,58 @@
+[package]
+name = "vezeria"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Modern SVG editor: CMYK, spot colors, GPU canvas, constraints, procedural nodes, versions"
+license = "MIT"
+homepage = "https://vezeria.com"
+repository = "https://github.com/vezeria/vezeria"
+
+[features]
+default = ["h264"]
+# Reads H.264 MP4 and MOV files without ffmpeg. H.264 is covered by patents, so the downloads on GitHub are built without it.
+h264 = ["dep:openh264"]
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = "0.31"
+egui_glow = "0.31"
+epaint_default_fonts = "0.31"
+glow = "0.16"
+kurbo = { version = "0.13", features = ["serde"] }
+lyon_tessellation = "1"
+i_overlay = "4"
+tiny-skia = "0.11"
+roxmltree = "0.20"
+fontdb = "0.23"
+rustybuzz = "0.20"
+moxcms = "0.7"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+vtracer = "0.6"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
+simplecss = "0.2"
+flate2 = "1"
+openh264 = { version = "0.9", default-features = false, features = ["source"], optional = true }
+re_mp4 = "0.6"
+base64 = "0.22"
+rayon = "1"
+unicode-bidi = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2

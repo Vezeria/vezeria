@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vezeria: editor SVG libero e gratuito</title>
+<meta name="description" content="Vezeria è un editor SVG libero e gratuito per Windows, macOS e Linux, con colori per la stampa, effetti sempre modificabili e testo verticale.">
+<link rel="canonical" href="https://vezeria.com/it/">
+<link rel="alternate" hreflang="en" href="https://vezeria.com/">
+<link rel="alternate" hreflang="it" href="https://vezeria.com/it/">
+<link rel="alternate" hreflang="x-default" href="https://vezeria.com/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://vezeria.com/it/">
+<meta property="og:title" content="Vezeria: editor SVG libero e gratuito">
+<meta property="og:description" content="Vezeria è un editor SVG libero e gratuito per Windows, macOS e Linux, con colori per la stampa, effetti sempre modificabili e testo verticale.">
+<meta property="og:image" content="https://vezeria.com/img/share.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#ffb938">
+<link rel="icon" href="../img/icon.svg" type="image/svg+xml">
+<link rel="preload" href="../font.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../style.css">
+<script src="../curve.js" defer></script>
+</head>
+<body>
+<header class="hero">
+<nav class="wide top">
+<a class="brand" href="./"><img src="../img/icon.svg" width="32" height="32" alt="">Vezeria</a>
+<a href="#download">Scarica</a>
+<a href="https://github.com/vezeria/vezeria">Codice sorgente</a>
+<a href="../" hreflang="en" lang="en">English</a>
+</nav>
+<div class="wide stage">
+<div>
+<h1>Un editor vettoriale gratuito che lavora in SVG</h1>
+<p class="lead">Vezeria serve per illustrazione, testo e stampa. È open source, funziona sul tuo computer e non chiede account.</p>
+<p class="go"><a class="button" href="#download">Scarica la versione alpha</a><a href="https://github.com/vezeria/vezeria">Leggi il codice sorgente</a></p>
+<p class="note">È la versione 0.1, appena nata. Tieni una copia dei tuoi file originali.</p>
+</div>
+<div class="sheet">
+<svg id="curve" viewBox="-24 8 304 236" role="group" aria-label="La lettera V fatta di due curve. Trascina i nodi o usa le frecce per cambiarne la forma.">
+<defs>
+<linearGradient id="g1" x1="60" y1="60" x2="128" y2="204" gradientUnits="userSpaceOnUse"><stop stop-color="#5aa9ff"/><stop offset="1" stop-color="#1f5fe0"/></linearGradient>
+<linearGradient id="g2" x1="196" y1="60" x2="128" y2="204" gradientUnits="userSpaceOnUse"><stop stop-color="#ffc04d"/><stop offset="1" stop-color="#f3621f"/></linearGradient>
+</defs>
+<g fill="none" stroke-width="38" stroke-linecap="round"><path class="right" stroke="url(#g2)" d="M200 62C190 130 164 176 128 206"/><path class="left" stroke="url(#g1)" d="M56 62C66 130 92 176 128 206"/></g>
+<g fill="none" stroke="#1c2136" stroke-width="1.2"><path class="left" d="M56 62C66 130 92 176 128 206"/><path class="right" d="M200 62C190 130 164 176 128 206"/><g stroke="#1c2136" stroke-width=".8"><line data-l="a1"/><line data-l="b1"/><line data-l="b2"/><line data-l="c1"/></g></g>
+<g class="grab" data-k="a1" tabindex="0" role="button" aria-label="Maniglia 1"><circle r="11" fill="transparent"/><circle class="mark" r="4" fill="#fff" stroke="#1f5fe0" stroke-width="1.6"/></g><g class="grab" data-k="b1" tabindex="0" role="button" aria-label="Maniglia 2"><circle r="11" fill="transparent"/><circle class="mark" r="4" fill="#fff" stroke="#1f5fe0" stroke-width="1.6"/></g><g class="grab" data-k="b2" tabindex="0" role="button" aria-label="Maniglia 3"><circle r="11" fill="transparent"/><circle class="mark" r="4" fill="#fff" stroke="#1f5fe0" stroke-width="1.6"/></g><g class="grab" data-k="c1" tabindex="0" role="button" aria-label="Maniglia 4"><circle r="11" fill="transparent"/><circle class="mark" r="4" fill="#fff" stroke="#1f5fe0" stroke-width="1.6"/></g><g class="grab" data-k="a" tabindex="0" role="button" aria-label="Nodo 1"><rect x="-13" y="-13" width="26" height="26" fill="transparent"/><rect class="mark" x="-6.5" y="-6.5" width="13" height="13" fill="#fff" stroke="#1f5fe0" stroke-width="1.6"/></g><g class="grab" data-k="b" tabindex="0" role="button" aria-label="Nodo 2"><rect x="-13" y="-13" width="26" height="26" fill="transparent"/><rect class="mark" x="-6.5" y="-6.5" width="13" height="13" fill="#fff" stroke="#1f5fe0" stroke-width="1.6"/></g><g class="grab" data-k="c" tabindex="0" role="button" aria-label="Nodo 3"><rect x="-13" y="-13" width="26" height="26" fill="transparent"/><rect class="mark" x="-6.5" y="-6.5" width="13" height="13" fill="#fff" stroke="#1f5fe0" stroke-width="1.6"/></g>
+</svg>
+<div class="code"><code id="curve-code">&lt;path d="M56 62C66 130 92 176 128 206"/&gt; &lt;path d="M200 62C190 130 164 176 128 206"/&gt;</code><button type="button" id="curve-reset">Ripristina</button></div>
+</div>
+</div>
+</header>
+<main>
+<div class="wide shot"><img src="../img/app.webp" srcset="../img/app-1280.webp 1280w, ../img/app.webp 2560w" sizes="(max-width: 96rem) 100vw, 96rem" width="2560" height="1570" alt="La finestra di Vezeria con un documento di prova: strumenti a sinistra, venti disegni di esempio al centro, colore, proprietà e livelli a destra."></div>
+<section class="part color wide"><div class="text"><h2>Il colore segue il disegno</h2><p>Traccia qualche curva, dai un colore a ogni lato e Vezeria riempie lo spazio in mezzo. Oppure metti punti di colore dove vuoi, o falli girare attorno a un centro.</p></div><div class="row"><img src="../img/diffusion.webp" width="720" height="615" alt="Un paesaggio al tramonto colorato con curve di diffusione" loading="lazy"><img src="../img/freeform.webp" width="708" height="600" alt="Un ovale con un gradiente a punti liberi" loading="lazy"><img src="../img/conic.webp" width="510" height="493" alt="Un cerchio con un gradiente conico e un testo lungo il bordo" loading="lazy"></div></section>
+<section class="part band"><div class="wide duo"><div class="text"><h2>Forme che puoi ancora cambiare</h2><p>Effetti, fusioni, 3D e angoli arrotondati non sostituiscono mai l’originale. Torni domani, cambi un numero e il disegno segue.</p><p>Fai clic destro su una selezione e passa sui comandi: ognuno mostra il risultato prima che tu lo scelga.</p></div><div class="pile"><img src="../img/blend.webp" width="706" height="571" alt="Una stella che diventa una sfera a passi" loading="lazy"><img src="../img/extrude.webp" width="506" height="236" alt="La parola SVG estrusa in 3D" loading="lazy"><img src="../img/fold.webp" width="500" height="588" alt="Un foglio di carta piegato che mostra il retro" loading="lazy"><img src="../img/decorate.webp" width="760" height="556" alt="Un albero decorato con stelle e palline" loading="lazy"></div></div></section>
+<section class="part wide duo flip"><div class="text"><h2>Il testo, una lettera alla volta</h2><p>Seleziona una parola, o una sola lettera, e dalle carattere, colore e contorno suoi. Il testo resta testo.</p><p>Vezeria compone anche le colonne verticali di cinese e giapponese, e unisce bene le lettere arabe anche in mezzo a un’altra lingua.</p></div><div><img src="../img/words.webp" width="716" height="445" alt="La frase “Every word has its own style inside”, con uno stile diverso per ogni parola" loading="lazy"></div></section>
+<section class="part band"><div class="wide duo"><div class="text"><h2>Disegni che nascono dai numeri</h2><p>Dentro c’è un foglio di calcolo. Collega un grafico alle sue celle, o lascia che una cella decida misura e posizione di un oggetto.</p><p>Per i lavori ripetitivi, collega nodi che creano, copiano, spargono e uniscono le forme.</p></div><div class="pile"><img src="../img/chart.webp" width="711" height="585" alt="Un grafico a barre con mele, pere e prugne" loading="lazy"><img src="../img/graph.webp" width="570" height="570" alt="Dodici stelle in cerchio, dal rosso al blu" loading="lazy"></div></div></section>
+<section class="part print"><div class="wide"><h2>Pronto per la tipografia</h2><dl><div><dt>CMYK e tinte piatte</dt><dd>Mescoli inchiostri veri. I colori restano come li hai scritti, senza passare da RGB.</dd></div><div><dt>Anteprima di stampa</dt><dd>Guardi la pagina con il tuo profilo ICC, con la sovrastampa, o una lastra alla volta.</dd></div><div><dt>PDF per la stampa</dt><dd>Esporti con abbondanza e crocini. La stessa finestra crea anche SVG, AI, PNG, JPG e WebP.</dd></div></dl></div></section>
+<section class="part missing wide duo"><div class="text"><h2>Che cosa manca ancora</h2><p>Vezeria è giovane. È giusto saperlo prima di farci affidamento.</p></div><ul><li>Alcuni filtri SVG, come luci e turbolenza, vengono ignorati. Vezeria avvisa quando succede.</li><li>Le maschere sfumate complesse sono solo approssimate.</li><li>Ha funzionato su Windows 11 e Linux. Su macOS non l’ha ancora provato nessuno.</li><li>Non ci sono estensioni, simboli e connettori, e nemmeno EPS.</li></ul></section>
+<section class="part get" id="download"><div class="wide"><h2>Scarica Vezeria 0.1</h2><table class="files"><tbody><tr><th scope="row">Windows</th><td><a href="https://github.com/vezeria/vezeria/releases/latest/download/vezeria-windows-x64.zip">vezeria-windows-x64.zip</a></td><td>Windows 10 e 11, 64 bit</td><td>Estrai lo zip e apri vezeria.exe.</td></tr><tr><th scope="row">macOS, Apple Silicon</th><td><a href="https://github.com/vezeria/vezeria/releases/latest/download/vezeria-macos-arm64.zip">vezeria-macos-arm64.zip</a></td><td>M1 e successivi, non ancora verificato</td><td>Estrai lo zip e apri Vezeria.</td></tr><tr><th scope="row">macOS, Intel</th><td><a href="https://github.com/vezeria/vezeria/releases/latest/download/vezeria-macos-x64.zip">vezeria-macos-x64.zip</a></td><td>Non ancora verificato</td><td>Estrai lo zip e apri Vezeria.</td></tr><tr><th scope="row">Linux</th><td><a href="https://github.com/vezeria/vezeria/releases/latest/download/vezeria-linux-x64.tar.gz">vezeria-linux-x64.tar.gz</a></td><td>64 bit, distribuzioni recenti</td><td>Estrai l’archivio e avvia ./vezeria.</td></tr></tbody></table><div class="text"><p>Windows e macOS avvisano che lo sviluppatore è sconosciuto, perché i file non sono ancora firmati. Su Windows scegli “Ulteriori informazioni”, poi “Esegui comunque”. Su macOS apri Impostazioni di Sistema, poi Privacy e sicurezza, e scegli “Apri comunque”.</p><p>Un file si è aperto male? <a href="https://github.com/vezeria/vezeria/issues/new/choose">Mandacelo</a>: è la cosa più utile che puoi fare.</p><p><a href="https://github.com/vezeria/vezeria/releases">Tutte le versioni</a></p></div></div></section>
+</main>
+<footer class="wide foot"><p>Vezeria è software libero con licenza MIT. Questo sito non usa cookie.</p><a href="https://github.com/vezeria/vezeria">GitHub</a><a href="https://github.com/vezeria/vezeria/issues">Segnala un problema</a></footer>
+</body>
+</html>
