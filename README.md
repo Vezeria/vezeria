@@ -264,6 +264,10 @@ cargo about generate --offline --locked --fail about.hbs -o THIRD_PARTY_NOTICES.
 
 Then also check the minimum Rust version given above and in `Cargo.toml`.
 
+## How it was made
+
+Vezeria was made possible with the help of AI, which wrote most of the code. The ideas, the design choices and the hands-on testing on Windows are by its human author. It has automated tests, and its importer was checked against real SVG files. If something breaks, please open an issue.
+
 ## License
 
 [MIT](LICENSE). The icon is `assets/icona.svg`, exported to PNG with Vezeria itself.
