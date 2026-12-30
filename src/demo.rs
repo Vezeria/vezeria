@@ -72,7 +72,7 @@ pub fn doc() -> Doc {
         f.iter().map(|p| (Point::new(x + p.0, y + p.1), hex(p.2))).collect(),
     ))]));
     // 5 fusione: forma e gradiente cambiano insieme
-    let grad = |kind, a: u32, b: u32, p0: (f64, f64), p1: (f64, f64)| AppItem::fill(Paint::Grad { kind, stops: vec![Stop { t: 0., color: hex(a) }, Stop { t: 1., color: hex(b) }], p0: p0.into(), p1: p1.into(), ratio: 1., spread: Spread::Pad });
+    let grad = |kind, a: u32, b: u32, p0: (f64, f64), p1: (f64, f64)| AppItem::fill(Paint::Grad { kind, stops: vec![Stop { t: 0., color: hex(a) }, Stop { t: 1., color: hex(b) }], p0: p0.into(), p1: p1.into(), ratio: 1., spread: Spread::Pad, focus: kurbo::Vec2::ZERO });
     let (x, y) = cell(5);
     let a = Node::new("A", Kind::Star { cx: x + 38., cy: y + 45., n: 5, r1: 36., r2: 16., rot: 0., poly: false }, vec![grad(GradKind::Linear, 0xffd166, 0xef476f, (x + 10., y + 10.), (x + 66., y + 80.)), st(Color::white(), 2.)]);
     let b = Node::new("B", Kind::Ellipse { cx: x + 195., cy: y + 155., rx: 42., ry: 42., arc: None }, vec![grad(GradKind::Radial, 0xffafcc, 0x5a189a, (x + 183., y + 143.), (x + 230., y + 180.)), st(Color::white(), 2.)]);
@@ -140,7 +140,7 @@ pub fn doc() -> Doc {
     let hues = [0xf72585u32, 0x7209b7, 0x4361ee, 0x4cc9f0, 0xf9c74f, 0xf72585];
     let stops = hues.iter().enumerate().map(|(i, c)| Stop { t: i as f32 / 5., color: hex(*c) }).collect();
     let conic = Node::new(tr("ui.conic"), Kind::Ellipse { cx: x + 118., cy: y + 118., rx: 66., ry: 66., arc: None }, vec![AppItem::fill(Paint::Grad {
-        kind: GradKind::Conic, stops, p0: Point::new(x + 118., y + 118.), p1: Point::new(x + 184., y + 118.), ratio: 1., spread: Spread::Pad,
+        kind: GradKind::Conic, stops, p0: Point::new(x + 118., y + 118.), p1: Point::new(x + 184., y + 118.), ratio: 1., spread: Spread::Pad, focus: kurbo::Vec2::ZERO,
     })]);
     let guide = Node::new(tr("ui.text_guide"), Kind::Path(vec![curve(&[(x + 34., y + 122.), (x + 58., y + 58.), (x + 118., y + 32.), (x + 178., y + 58.), (x + 202., y + 122.)])]), vec![]);
     let mut t = text(tr("ui.demo_text_on_curve"), 0., 0., 22., 700, ink.clone());

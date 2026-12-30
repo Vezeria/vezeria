@@ -61,16 +61,18 @@ fn draw(pm: &mut sk::Pixmap, d: &Draw, view: Affine, proof: &Proof) {
         return;
     }
     match &d.paint {
-        Paint::Grad { kind, stops, p0, p1, spread, .. } => {
+        Paint::Grad { kind, stops, p0, p1, spread, focus, .. } => {
             let st: Vec<sk::GradientStop> = stops.iter().map(|s| sk::GradientStop::new(s.t, col(proofed(&s.color, proof), d.alpha))).collect();
             let sp = match spread { Spread::Pad => sk::SpreadMode::Pad, Spread::Repeat => sk::SpreadMode::Repeat, Spread::Reflect => sk::SpreadMode::Reflect };
             let c = a.as_coeffs().map(|v| v as f32);
             let t = sk::Transform::from_row(c[0], c[1], c[2], c[3], c[4], c[5]);
             let f = |p: &Point| sk::Point::from_xy(p.x as f32, p.y as f32);
+            let (v, k) = (*p1 - *p0, inside(*focus));
+            let from = *p0 + v * k.x + Vec2::new(-v.y, v.x) * k.y;
             let s = if *kind == GradKind::Linear {
                 sk::LinearGradient::new(f(p0), f(p1), st, sp, t)
             } else {
-                sk::RadialGradient::new(f(p0), f(p0), (*p1 - *p0).hypot() as f32, st, sp, t)
+                sk::RadialGradient::new(f(&from), f(p0), (*p1 - *p0).hypot() as f32, st, sp, t)
             };
             match s {
                 Some(s) => paint.shader = s,

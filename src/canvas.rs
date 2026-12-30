@@ -108,7 +108,7 @@ pub struct Canvas {
     pen_replay: bool,
     /// figure della voce di Cronologia sotto il mouse
     pub light: Option<Light>,
-    pub flush: crate::flush::FlushState,
+    pub tidy: crate::tidy::TidyState,
     /// grafi che adesso non disegnano niente e dove si trovano: sulla tela ne resta un'icona
     ghosts: ((Id, u64), Vec<(Id, Point)>),
     /// spazi che il Secchiello considera chiusi, in pixel dello schermo
@@ -169,7 +169,7 @@ pub struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Canvas {
-            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, flush: Default::default(), ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), targets: Default::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
+            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, tidy: crate::tidy::TidyState::new(), ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), targets: Default::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
             hit: (None, None), blend: None, measure: None, star_n: 5, poly: false, brush: Some(BrushKind::Taper), size: 12., radius: 0.,
             gmode: GMode::Kind(GradKind::Linear), diff: (Color::rgb8(255, 170, 90), Color::rgb8(50, 70, 170)), deep: false, board: 0, page_crop: false, dropper: false, loupe: None, color_tol: 2., color_strokes: false, picked: None, pen_in: vec![], pen_now: Default::default(), pen_seen: false, pen_force: true, pen_tilt: true, pen_min: 0.03, flip: None, lock: None, pen_at: None, slot_for: None, slot_auto: false, tall: 0., last_sp: Pos2::ZERO,
         }
@@ -933,10 +933,7 @@ impl App {
             }
             Tool::Text => { crate::panels::dir_buttons(ui, &mut self.cv.text_dir); }
             Tool::Decorate => self.deco_options(ui),
-            Tool::Flush => {
-                ui.label(tr("ui.flush_distance")).on_hover_text(tr("ui.flush_distance_hint"));
-                ui.add(egui::DragValue::new(&mut self.cv.flush.tol).range(0.01..=100.).speed(0.05).suffix(" px").max_decimals(2));
-            }
+            Tool::Tidy => self.tidy_options(ui),
             Tool::SameColor => {
                 if let Some(c) = &self.cv.picked {
                     let (r, _) = ui.allocate_exact_size(vec2(18., 18.), egui::Sense::hover());
@@ -1094,6 +1091,7 @@ impl App {
             let (q, rev, z) = (v.d(m), self.t().rev, v.z);
             if self.cv.loupe.as_ref().is_none_or(|l| l.0 != q || l.1 != rev || l.2 != z) { self.cv.loupe = Some((q, rev, z, self.pixels_at(q, z, 11))) }
         }
+        self.glow_update();
         self.overlay(&p, &v, r, ui.input(|i| i.pointer.hover_pos()).filter(|p| r.contains(*p)));
         if self.rulers { self.draw_rulers(ui, full, r, &v) }
         self.text_editor(ui, &v);
@@ -1119,7 +1117,7 @@ impl App {
         self.cv.last_sp = sp;
         let q = v.d(sp);
         if let (true, false, None, Some(a)) = (self.tool == Tool::Pen && step(m).is_some(), down, &self.cv.drag, self.cv.pen.last().map(|n| n.p)) { self.lock(a, q, m); }
-        if self.tool == Tool::Flush { let id = ops::hit(&self.t().doc, q, 5. / v.z, true); self.flush_over(id) }
+        if self.tool == Tool::Tidy { let id = ops::hit(&self.t().doc, q, 5. / v.z, true); self.tidy_over(id) }
         self.pen_samples(&pen, press, v, ctx.pixels_per_point() as f64);
         let typing = ctx.wants_keyboard_input();
         if !typing {
@@ -1417,7 +1415,7 @@ impl App {
                     _ => self.cv.blend = None,
                 }
             }
-            Tool::Flush => if let Some(id) = ops::hit(&self.t().doc, q, 5. / v.z, true) { self.flush_click(id) },
+            Tool::Tidy => if let Some(id) = ops::hit(&self.t().doc, q, 5. / v.z, true) { self.tidy_click(id) },
             Tool::Decorate => { let deep = self.cv.deep || m.command; self.deco_click(q, 5. / v.z, deep, true) }
             Tool::Weave => self.weave_at(q),
             Tool::Persp => {
@@ -1982,12 +1980,12 @@ impl App {
                 self.live(|d| drop(d.edit(id, |n| {
                     let p = n.style[item].paint_mut();
                     match p {
-                        Paint::Grad { kind: k, p0, p1, .. } => (*k, *p0, *p1) = (kind, from, l),
+                        Paint::Grad { kind: k, p0, p1, focus, .. } => (*k, *p0, *p1, *focus) = (kind, from, l, Vec2::ZERO),
                         _ => {
                             let c = p.main_color();
                             let mut e = c.lerp(&Color::white(), 0.85);
                             e.a = c.a;
-                            *p = Paint::Grad { kind, stops: vec![Stop { t: 0., color: c }, Stop { t: 1., color: e }], p0: from, p1: l, ratio: 1., spread: Spread::Pad };
+                            *p = Paint::Grad { kind, stops: vec![Stop { t: 0., color: c }, Stop { t: 1., color: e }], p0: from, p1: l, ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO };
                         }
                     }
                 })));
@@ -2430,6 +2428,13 @@ impl App {
                 }
             }
         }
+        // riga dell'elenco dei livelli sotto il mouse: il suo oggetto si accende
+        if self.pn.over.is_some() {
+            for (_, m) in &self.pn.glow.shapes {
+                if let Some(m) = m { p.add(App::glow_mesh(m, ACC.gamma_multiply(0.3), |q| v.s(q))); }
+            }
+            for (w, c) in [(9_f32, ACC.gamma_multiply(0.35)), (5., Color32::WHITE), (2.5, ACC)] { for (b, _) in &self.pn.glow.shapes { line(p, v, b, Line::new(w, c)) } }
+        }
         if let Some(l) = &self.cv.light {
             // arancione: il blu si confonderebbe con la selezione
             let c = Color32::from_rgb(255, 120, 0);
@@ -2452,14 +2457,23 @@ impl App {
             label(p, r.left_bottom() + vec2(14., -30.), text);
             if self.cv.preview.is_some() { return }
         }
-        if let (Tool::Flush, Some((id, text, moves)), Some(_)) = (self.tool, self.flush_info(), mouse) {
+        if let (Tool::Tidy, Some((id, text, found)), Some(_)) = (self.tool, self.tidy_info(), mouse) {
             if let Some(b) = ops::doc_path(doc, id).filter(|b| b.elements().len() < 4000) { line(p, v, &b, Line::new(1.5_f32, ACC)) }
-            // il punto com'è e dove andrebbe: a volte la differenza è meno di un pixel, quindi conta il cerchio
-            let c = Color32::from_rgb(255, 120, 0);
-            for m in moves {
-                p.line_segment([v.s(m.from), v.s(m.to)], Line::new(1.5_f32, c));
-                p.circle(v.s(m.to), 7., Color32::from_white_alpha(120), Line::new(4_f32, Color32::WHITE));
-                p.circle_stroke(v.s(m.to), 7., Line::new(2_f32, c));
+            if let Some((r, b)) = found {
+                let c = Color32::from_rgb(255, 120, 0);
+                // come diventerebbe
+                if b.elements().len() < 4000 { line(p, v, b, Line::new(4_f32, Color32::WHITE)); line(p, v, b, Line::new(2_f32, c)) }
+                // nodi che se ne vanno
+                for q in &r.nodes {
+                    let s = v.s(*q);
+                    for w in [Line::new(4_f32, Color32::WHITE), Line::new(2_f32, Color32::from_rgb(220, 30, 50))] { for d in [vec2(4., 4.), vec2(4., -4.)] { p.line_segment([s - d, s + d], w); } }
+                }
+                // il punto com'è e dove andrebbe: a volte la differenza è meno di un pixel, quindi conta il cerchio
+                for m in &r.points {
+                    p.line_segment([v.s(m.from), v.s(m.to)], Line::new(1.5_f32, c));
+                    p.circle(v.s(m.to), 7., Color32::from_white_alpha(120), Line::new(4_f32, Color32::WHITE));
+                    p.circle_stroke(v.s(m.to), 7., Line::new(2_f32, c));
+                }
             }
             label(p, r.left_bottom() + vec2(14., -30.), text);
         }

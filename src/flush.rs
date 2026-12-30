@@ -1,7 +1,5 @@
-//! Accosta: i punti di una figura quasi appoggiati ai bordi di un'altra ci finiscono sopra con esattezza.
-use crate::app::*;
+//! Una delle correzioni di "Aggiusta forme" (tidy.rs): i punti di una figura quasi appoggiati ai bordi di un'altra ci finiscono sopra con esattezza.
 use crate::constraints;
-use crate::i18n::{tr, trf};
 use crate::model::*;
 use crate::ops;
 use crate::scene;
@@ -16,7 +14,7 @@ pub struct Move {
     pub to: Point,
 }
 const SAME: f64 = 1e-9;
-const SHAPE: &str = "ui.flush_needs_shape";
+pub const SHAPE: &str = "ui.tidy_needs_shape";
 
 /// Bordi e spigoli delle altre figure visibili vicine a `near`.
 fn edges(d: &Doc, id: Id, near: Rect) -> (Vec<PathSeg>, Vec<Point>) {
@@ -39,7 +37,7 @@ fn edges(d: &Doc, id: Id, near: Rect) -> (Vec<PathSeg>, Vec<Point>) {
     (s, p)
 }
 /// Lato dritto, qualunque sia il modo in cui è scritto.
-fn straight(s: &PathSeg) -> Option<Line> {
+pub fn straight(s: &PathSeg) -> Option<Line> {
     let l = Line::new(s.start(), s.end());
     let u = l.p1 - l.p0;
     if u.hypot() < SAME { return None }
@@ -50,15 +48,35 @@ fn on(l: &Line, p: Point) -> Point {
     let u = l.p1 - l.p0;
     l.p0 + u * (u.dot(p - l.p0) / u.hypot2())
 }
+/// L'oggetto, se ha nodi propri su cui lavorare.
+pub fn fit_for(d: &Doc, id: Id) -> Result<&Node, &'static str> {
+    let n = d.node(id).ok_or(SHAPE)?;
+    if n.children().is_some() || !n.effects.is_empty() || n.extrude.is_some() || n.fold.is_some() || d.world(id).determinant().abs() < 1e-12
+        || matches!(n.kind, Kind::Image(_) | Kind::Text(_) | Kind::Clone(_) | Kind::Graph(_) | Kind::Chart(_) | Kind::Blend { .. }) { return Err(SHAPE) }
+    Ok(n)
+}
+/// Lati dritti della figura, come coppie di nodi.
+pub fn sides(n: &Node) -> Vec<(usize, usize)> {
+    match &n.kind {
+        Kind::Net(net) => (0..net.edges.len()).filter(|i| crate::net::is_straight(net, *i)).map(|i| (net.edges[i].a, net.edges[i].b)).collect(),
+        Kind::Path(s) => {
+            let (mut o, mut k) = (vec![], 0);
+            for s in s {
+                let l = s.nodes.len();
+                o.extend((0..if s.closed { l } else { l.saturating_sub(1) }).filter(|i| straight(&PathSeg::Cubic(kurbo::CubicBez::new(s.nodes[*i].p, s.nodes[*i].hout, s.nodes[(i + 1) % l].hin, s.nodes[(i + 1) % l].p))).is_some()).map(|i| (k + i, k + (i + 1) % l)));
+                k += l;
+            }
+            o
+        }
+        _ => vec![],
+    }
+}
 /// Cosa si sposterebbe con una distanza `tol`. Il documento restituito ha già la figura in forma di nodi.
 pub fn plan(d: &Doc, id: Id, tol: f64) -> Result<(Doc, Vec<Move>), &'static str> {
-    let n = d.node(id).ok_or(SHAPE)?;
-    if n.children().is_some() || !n.effects.is_empty() || n.extrude.is_some() || n.fold.is_some()
-        || matches!(n.kind, Kind::Image(_) | Kind::Text(_) | Kind::Clone(_) | Kind::Graph(_) | Kind::Chart(_) | Kind::Blend { .. }) { return Err(SHAPE) }
+    let n = fit_for(d, id)?;
     let mut e = d.clone();
     if !matches!(n.kind, Kind::Path(_) | Kind::Net(_)) { ops::to_path(&mut e, &[id]) }
     let (n, w) = (e.node(id).ok_or(SHAPE)?, e.world(id));
-    if w.determinant().abs() < 1e-12 { return Err(SHAPE) }
     let pts: Vec<Point> = constraints::points(n).into_iter().map(|p| w * p).collect();
     let bb = pts.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)).ok_or(SHAPE)?;
     // su una figura minuscola la stessa distanza non è più un'inezia
@@ -77,20 +95,7 @@ pub fn plan(d: &Doc, id: Id, tol: f64) -> Result<(Doc, Vec<Move>), &'static str>
         to[k] = corner.filter(|q| free(*q, &to)).or_else(|| edge().filter(|q| free(*q, &to)));
     }
     // un lato che sporge oltre quello vicino: gli estremi sono lontani, ma il lato gli corre accanto
-    let sides: Vec<(usize, usize)> = match &n.kind {
-        Kind::Net(net) => (0..net.edges.len()).filter(|i| crate::net::is_straight(net, *i)).map(|i| (net.edges[i].a, net.edges[i].b)).collect(),
-        Kind::Path(s) => {
-            let (mut o, mut k) = (vec![], 0);
-            for s in s {
-                let l = s.nodes.len();
-                o.extend((0..if s.closed { l } else { l.saturating_sub(1) }).filter(|i| straight(&PathSeg::Cubic(kurbo::CubicBez::new(s.nodes[*i].p, s.nodes[*i].hout, s.nodes[(i + 1) % l].hin, s.nodes[(i + 1) % l].p))).is_some()).map(|i| (k + i, k + (i + 1) % l)));
-                k += l;
-            }
-            o
-        }
-        _ => vec![],
-    };
-    for (a, b) in sides {
+    for (a, b) in sides(n) {
         if to[a].is_some() || to[b].is_some() { continue }
         let (p, q) = (pts[a], pts[b]);
         let best = segs.iter().filter_map(straight).filter_map(|l| {
@@ -143,51 +148,6 @@ pub fn snap(d: &mut Doc, id: Id, tol: f64) -> Result<usize, &'static str> {
     });
     *d = e;
     Ok(v.len())
-}
-
-/// Ultima figura esaminata con il puntatore sopra.
-pub struct Hover {
-    key: Option<(Id, Id, u64, u64)>,
-    pub moves: Result<Vec<Move>, &'static str>,
-}
-impl Default for FlushState { fn default() -> Self { FlushState { tol: 2., hover: Hover { key: None, moves: Ok(vec![]) } } } }
-pub struct FlushState {
-    /// distanza, in unità del documento, sotto cui un punto è "quasi" sul bordo
-    pub tol: f64,
-    pub hover: Hover,
-}
-impl App {
-    pub fn flush_over(&mut self, id: Option<Id>) {
-        let (uid, rev, tol) = (self.t().uid, self.t().rev, self.cv.flush.tol);
-        let key = id.map(|i| (uid, i, rev, tol.to_bits()));
-        if self.cv.flush.hover.key == key { return }
-        let moves = match id { Some(i) => plan(&self.t().doc, i, tol).map(|p| p.1), None => Ok(vec![]) };
-        self.cv.flush.hover = Hover { key, moves };
-    }
-    /// Figura sotto il puntatore, con cosa farebbe un clic.
-    pub fn flush_info(&self) -> Option<(Id, String, &[Move])> {
-        let h = &self.cv.flush.hover;
-        let id = h.key?.1;
-        Some(match &h.moves {
-            Err(e) => (id, tr(e).into(), &[]),
-            Ok(v) if v.is_empty() => (id, tr("ui.flush_nothing").into(), &[]),
-            Ok(v) => (id, trf("ui.flush_will", &[v.len().to_string()]), v),
-        })
-    }
-    pub fn flush_click(&mut self, id: Id) {
-        let mut d = self.t().doc.clone();
-        match snap(&mut d, id, self.cv.flush.tol) {
-            Ok(0) => self.say(tr("ui.flush_nothing")),
-            Ok(n) => {
-                self.change(tr("tool.flush"), |x| *x = d);
-                self.say(trf("ui.flush_done", &[n.to_string()]));
-            }
-            Err(e) => self.say(tr(e)),
-        }
-        self.tab().sel = vec![id];
-        self.tab().nsel.clear();
-        self.pn.item = None;
-    }
 }
 
 #[cfg(test)]

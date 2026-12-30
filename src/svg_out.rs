@@ -6,7 +6,7 @@ use crate::model::*;
 use crate::scene::{self, Cmd, Ctx, Tex};
 use crate::vcs::Repo;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use kurbo::{Affine, BezPath, PathEl, Rect, Shape};
+use kurbo::{Affine, BezPath, PathEl, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::io::{Read, Write as _};
@@ -214,7 +214,7 @@ impl S<'_> {
                 let c = stops.last().map(|s| s.color.clone()).unwrap_or(Color::black());
                 Some(format!(" {attr}=\"{}\"{}", hx(&c), op(alpha * c.a)))
             }
-            Paint::Grad { kind, stops, p0, p1, ratio, spread } if *kind != GradKind::Conic => {
+            Paint::Grad { kind, stops, p0, p1, ratio, spread, focus } if *kind != GradKind::Conic => {
                 let i = self.id();
                 let sp = match spread { Spread::Pad => "", Spread::Repeat => " spreadMethod=\"repeat\"", Spread::Reflect => " spreadMethod=\"reflect\"" };
                 let st: String = stops.iter().map(|s| format!("<stop offset=\"{}\" stop-color=\"{}\"{}/>", n(s.t as f64), hx(&s.color), if s.color.a < 0.999 { format!(" stop-opacity=\"{}\"", n(s.color.a as f64)) } else { String::new() })).collect();
@@ -223,7 +223,9 @@ impl S<'_> {
                 } else {
                     let v = *p1 - *p0;
                     let m = Affine::new([v.x, v.y, -v.y * ratio, v.x * ratio, p0.x, p0.y]);
-                    writeln!(self.defs, "<radialGradient id=\"{i}\" gradientUnits=\"userSpaceOnUse\" cx=\"0\" cy=\"0\" r=\"1\"{}{sp}>{st}</radialGradient>", mat(m).replace(" transform", " gradientTransform"))
+                    let f = inside(*focus);
+                    let fo = if f == Vec2::ZERO { String::new() } else { format!(" fx=\"{}\" fy=\"{}\"", n(f.x), n(f.y)) };
+                    writeln!(self.defs, "<radialGradient id=\"{i}\" gradientUnits=\"userSpaceOnUse\" cx=\"0\" cy=\"0\" r=\"1\"{fo}{}{sp}>{st}</radialGradient>", mat(m).replace(" transform", " gradientTransform"))
                 };
                 Some(format!(" {attr}=\"url(#{i})\"{}", op(alpha)))
             }

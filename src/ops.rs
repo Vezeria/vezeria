@@ -152,6 +152,9 @@ pub fn order(d: &mut Doc, sel: &[Id], how: u8) {
     }
     for id in ids {
         d.siblings(id, |v, i| {
+            // il vicino è scelto anche lui e non si è potuto spostare: scavalcarlo mescolerebbe il blocco
+            let next = match how { 1 => i.checked_sub(1), 2 => Some(i + 1), _ => None };
+            if next.and_then(|k| v.get(k)).is_some_and(|n| sel.contains(&n.id)) { return }
             let n = v.remove(i);
             let j = match how { 0 => 0, 1 => i.saturating_sub(1), 2 => (i + 1).min(v.len()), _ => v.len() };
             v.insert(j, n);
@@ -436,7 +439,7 @@ pub fn to_path(d: &mut Doc, sel: &[Id]) {
     }
 }
 /// Ellisse con i quattro nodi ai lati, come ci si aspetta di trovarli per modificarla.
-fn four_nodes(cx: f64, cy: f64, rx: f64, ry: f64) -> SubPath {
+pub fn four_nodes(cx: f64, cy: f64, rx: f64, ry: f64) -> SubPath {
     const K: f64 = 0.5522847498307936;
     let nodes = [(0., -1.), (1., 0.), (0., 1.), (-1., 0.)].map(|(x, y): (f64, f64)| {
         let at = |x: f64, y: f64| Point::new(cx + x * rx, cy + y * ry);
@@ -1328,7 +1331,7 @@ mod tests {
         let mut r = |st: Style| add(&mut d, l, Node::new("r", Kind::Rect { x: 0., y: 0., w: 9., h: 9., r: 0. }, st));
         let f = |a, b, c| AppItem::fill(Paint::Solid(Color::rgb8(a, b, c)));
         let (a, b, c) = (r(vec![f(200, 40, 40)]), r(vec![f(205, 44, 38)]), r(vec![f(40, 40, 200)]));
-        let g = r(vec![AppItem::fill(Paint::Grad { kind: GradKind::Linear, stops: vec![Stop { t: 0., color: Color::white() }, Stop { t: 1., color: Color::rgb8(200, 40, 40) }], p0: Point::ZERO, p1: Point::new(9., 0.), ratio: 1., spread: Spread::Pad })]);
+        let g = r(vec![AppItem::fill(Paint::Grad { kind: GradKind::Linear, stops: vec![Stop { t: 0., color: Color::white() }, Stop { t: 1., color: Color::rgb8(200, 40, 40) }], p0: Point::ZERO, p1: Point::new(9., 0.), ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO })]);
         let s = r(vec![AppItem::stroke(Stroke::new(Color::rgb8(200, 40, 40), 2.))]);
         let hidden = r(vec![AppItem { visible: false, ..f(200, 40, 40) }]);
         let k = Color::rgb8(200, 40, 40);

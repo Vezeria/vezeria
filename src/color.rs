@@ -129,6 +129,58 @@ pub fn hex(c: &Color) -> String {
 pub fn b8(v: f32) -> u8 {
     (v.clamp(0., 1.) * 255.).round() as u8
 }
+/// Le funzioni di colore di CSS 4: `color(display-p3 …)`, `lab`, `lch`, `oklab`, `oklch`, `hwb`. Ciò che sta fuori da sRGB si taglia.
+fn modern(f: &str, arg: &str) -> Option<Color> {
+    let mut w: Vec<&str> = arg.trim().strip_suffix(')')?.split([' ', '/', '\t', '\n']).filter(|s| !s.is_empty()).collect();
+    let space = if f == "color" { if w.is_empty() { return None } w.remove(0) } else { "" };
+    if !matches!(w.len(), 3 | 4) { return None }
+    // il 100% vale `full`
+    let g = |i: usize, full: f64| -> Option<f64> {
+        let t = w[i];
+        let v = if t == "none" { 0. } else if let Some(p) = t.strip_suffix('%') { p.parse::<f64>().ok()? / 100. * full } else { t.trim_end_matches("deg").parse().ok()? };
+        v.is_finite().then_some(v)
+    };
+    let mul = |m: [[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| m[i][j] * v[j]).sum()) };
+    let curve = |v: f64| if v.abs() <= 0.04045 { v / 12.92 } else { ((v.abs() + 0.055) / 1.055).powf(2.4).copysign(v) };
+    let gamma = |v: f64| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+    // da XYZ (bianco D65) a sRGB lineare
+    let xyz = |v: [f64; 3]| mul([[3.2409699419, -1.5373831776, -0.4986107603], [-0.9692436363, 1.8759675015, 0.0415550574], [0.0556300797, -0.2039769589, 1.0569715142]], v);
+    let polar = |l: f64, c: f64, h: f64| { let (s, k) = h.to_radians().sin_cos(); [l, c * k, c * s] };
+    let lin = match f {
+        "color" => {
+            let v = [g(0, 1.)?, g(1, 1.)?, g(2, 1.)?];
+            match space {
+                "srgb" => v.map(curve),
+                "srgb-linear" => v,
+                "display-p3" => mul([[1.2249401763, -0.2249401763, 0.], [-0.0420569547, 1.0420569547, 0.], [-0.0196375546, -0.0786360456, 1.0982736001]], v.map(curve)),
+                "xyz" | "xyz-d65" => xyz(v),
+                _ => return None,
+            }
+        }
+        "hwb" => {
+            let (h, w, b) = (g(0, 360.)?.rem_euclid(360.) / 60., g(1, 1.)?.clamp(0., 1.), g(2, 1.)?.clamp(0., 1.));
+            let k = |n: f64| ((h + n).rem_euclid(6.) - 3.).abs().clamp(1., 2.) - 1.;
+            let sum = (w + b).max(1.);
+            [k(0.), k(4.), k(2.)].map(|v| curve(v * (1. - (w + b) / sum) + w / sum))
+        }
+        "lab" | "lch" => {
+            let [l, a, b] = if f == "lab" { [g(0, 100.)?, g(1, 125.)?, g(2, 125.)?] } else { polar(g(0, 100.)?, g(1, 150.)?, g(2, 360.)?) };
+            let y = (l + 16.) / 116.;
+            let inv = |t: f64| if t > 6. / 29. { t * t * t } else { (t - 4. / 29.) * 108. / 841. };
+            let d50 = [0.9642956764 * inv(y + a / 500.), inv(y), 0.8251046025 * inv(y - b / 200.)];
+            xyz(mul([[0.9554734215, -0.0230984549, 0.0632592432], [-0.0283697093, 1.0099953980, 0.0210414002], [0.0123140148, -0.0205076493, 1.3303659009]], d50))
+        }
+        _ => {
+            let v = if f == "oklab" { [g(0, 1.)?, g(1, 0.4)?, g(2, 0.4)?] } else { polar(g(0, 1.)?, g(1, 0.4)?, g(2, 360.)?) };
+            let lms = mul([[1., 0.3963377774, 0.2158037573], [1., -0.1055613458, -0.0638541728], [1., -0.0894841775, -1.2914855480]], v).map(|v| v * v * v);
+            mul([[4.0767416621, -3.3077115913, 0.2309699292], [-1.2684380046, 2.6097574011, -0.3413193965], [-0.0041960863, -0.7034186147, 1.7076147010]], lms)
+        }
+    };
+    let [r, gr, b] = lin.map(|v| gamma(v.clamp(0., 1.)).clamp(0., 1.) as f32);
+    let mut c = Color::rgb(r, gr, b);
+    if w.len() == 4 { c.a = g(3, 1.)?.clamp(0., 1.) as f32 }
+    Some(c)
+}
 pub fn parse_css(s: &str) -> Option<Color> {
     let s = s.trim().to_lowercase();
     if let Some(h) = s.strip_prefix('#') {
@@ -162,6 +214,7 @@ pub fn parse_css(s: &str) -> Option<Color> {
         c.a = if v.len() > 3 { g(3)?.clamp(0., 1.) } else { 1. };
         return Some(c);
     }
+    if let Some((f, a)) = s.split_once('(').filter(|a| matches!(a.0, "color" | "lab" | "lch" | "oklab" | "oklch" | "hwb")) { return modern(f, a) }
     if let Some(a) = s.strip_prefix("rgb").and_then(|s| s.split_once('(')) {
         let n: Vec<f32> = a.1.trim_end_matches(')')
             .split([',', ' ', '/']).filter(|s| !s.is_empty()).enumerate()

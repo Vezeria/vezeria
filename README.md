@@ -77,7 +77,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 ### Color and appearance
 
 - **Color models:** HSB, RGB, native CMYK and spot colors, in RGB or CMYK documents.
-- **Gradients:** linear, radial, conic, freeform points and diffusion curves.
+- **Gradients:** linear, radial (with a movable light point), conic, freeform points and diffusion curves.
 - **Patterns:** vector patterns for fills, strokes, words and chart parts. Edit one and every use updates.
 - **Strokes:** multiple fills and strokes per object; inside, centered or outside alignment; variable width; dashes; six arrowheads.
 - **Bucket:** colors an area enclosed by separate lines, and can ignore small gaps.
@@ -106,7 +106,8 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Along a line:** spaces objects evenly along a path, and can turn each one to follow it.
 - **Decorate:** fills shapes with copies of other objects, with adjustable density and random color and rotation.
 - **Snapping:** points, edges, bounds, guides and grid, each one optional.
-- **Make flush:** click a shape and its points that almost touch the edges of other shapes land exactly on them. Circles show which points will move before you click.
+- **Tidy shapes:** click a shape that is almost right and it becomes right. Checkboxes decide what to correct: nodes the drawing can do without, hand-drawn circles, rectangles and polygons, sides almost horizontal or vertical, sides almost parallel, points that almost touch other shapes. Each outline of a shape, holes included, is corrected on its own. The result shows before you click.
+- **Many layers at once:** in the Layers panel, `Ctrl`+click adds one row and `Shift`+click takes everything up to it, as with files. Drag one of them and they all move, in the same order. Each row has a thumbnail of its contents alone, and pointing at a row lights up its object on the canvas.
 - **Structure:** layers, groups, clipping masks, non-destructive crop, linked clones, auto layout in rows or columns.
 - **Pages:** multiple artboards; resize, change resolution, crop, fit to selection or drawing, remove objects outside the page.
 
@@ -146,7 +147,7 @@ On macOS, use `Cmd` instead of `Ctrl`. The program lists the main shortcuts when
 | `M` `E` `S` `T` | Rectangle, ellipse, star, text |
 | `F` `W` `C` `J` `K` | Bucket, stroke width, crop, shape builder, knife |
 | `O` `X` `I` `Y` `U` | Blend, weave, eyedropper, select by color, measure |
-| `R` | Make flush |
+| `R` | Tidy shapes |
 | `Q` `%` | Rectangle or lasso, snapping on or off |
 
 | Commands | |
@@ -185,12 +186,15 @@ filters become editable properties or objects.
 The importer was tested on 1,536 real files (flags, coats of arms, chess pieces and maps). None made the program crash or
 broke an edit. One malformed file was rejected, and 1,484 matched the drawing made by [resvg](https://github.com/linebender/resvg)
 with less than 1% of pixels differing. On resvg's own test suite, which is much harsher, 1,357 files out of 1,949 match.
+Version 0.1.3 was also compared with Chrome on 4,079 other files (clip art, emoji, logos, icons, charts and diagrams): no crashes,
+and two files with invalid or inconsistent XML were rejected.
 
 ## Known limits
 
 - **Filters:** lighting, turbulence, displacement and morphology are ignored, with a warning.
 - **Masks:** they become clips, or transparency when they are a single gradient. Other soft masks are approximate.
 - **Gradients:** focal radius (`fr`) and linearRGB interpolation are not supported, nor are gradient meshes.
+- **Embedded HTML:** text written in `foreignObject` is skipped, unless the file also has a plain text version.
 - **Vertical text:** no tate-chu-yoko (horizontal digits inside a column) and no furigana.
 - **.ai files** are PDFs. They should open in Illustrator, but this has not been tested. Effects and complex layers arrive expanded. There is no EPS.
 - **CMYK:** without an ICC profile, the conversion from RGB is approximate.

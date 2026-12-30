@@ -54,9 +54,10 @@ pub struct Frame {
     pub paste: [f32; 3],
 }
 const VS: &str = "layout(location=0) in vec2 p; uniform mat3 uM; out vec2 l; void main(){ l=p; vec3 q=uM*vec3(p,1.0); gl_Position=vec4(q.xy,0.0,1.0); }";
-const FS: &str = "in vec2 l; out vec4 o; uniform mat3 uG; uniform int uK; uniform int uS; uniform int uN; uniform vec4 uC[32]; uniform float uT[32]; uniform float uA; uniform sampler2D uX;
+const FS: &str = "in vec2 l; out vec4 o; uniform mat3 uG; uniform int uK; uniform int uS; uniform int uN; uniform vec4 uC[32]; uniform float uT[32]; uniform float uA; uniform sampler2D uX; uniform vec2 uF;
+float rad(vec2 q){ vec2 d=q-uF; float k=dot(uF,d); float a=1.0-dot(uF,uF); return a>=1.0?length(q):(k+sqrt(max(k*k+dot(d,d)*a,0.0)))/a; }
 void main(){ if(uK==0){ o=uC[0]*uA; return; } vec2 q=(uG*vec3(l,1.0)).xy; if(uK==4){ o=texture(uX,q)*uA; return; }
-float t = uK==1 ? q.x : (uK==2 ? length(q) : fract(atan(q.y,q.x)/6.28318530718));
+float t = uK==1 ? q.x : (uK==2 ? rad(q) : fract(atan(q.y,q.x)/6.28318530718));
 if(uS==0) t=clamp(t,0.0,1.0); else if(uS==1) t=fract(t); else t=1.0-abs(mod(t,2.0)-1.0);
 vec4 c=uC[0]; for(int i=1;i<uN;i++){ c=mix(c,uC[i],clamp((t-uT[i-1])/max(uT[i]-uT[i-1],1e-6),0.0,1.0)); }
 o=vec4(c.rgb*c.a,c.a)*uA; }";
@@ -119,7 +120,7 @@ unsafe fn tex(gl: &glow::Context, w: i32, h: i32, px: Option<&[u8]>) -> glow::Te
 impl Gpu {
     pub fn new(gl: &glow::Context) -> Result<Gpu, String> {
         unsafe {
-            let draw = prog(gl, FS, &["uM", "uG", "uK", "uS", "uN", "uC", "uT", "uA", "uX"])?;
+            let draw = prog(gl, FS, &["uM", "uG", "uK", "uS", "uN", "uC", "uT", "uA", "uX", "uF"])?;
             let blur = prog(gl, FB, &["uM", "uX", "uD", "uR"])?;
             let comp = prog(gl, FC, &["uM", "uX", "uB", "uK", "uA", "uC", "uD", "uO", "uG"])?;
             let vao = gl.create_vertex_array()?;
@@ -216,13 +217,15 @@ impl Gpu {
             });
             e.used = f;
             gl.bind_texture(glow::TEXTURE_2D, Some(e.t));
-        } else if let Paint::Grad { kind, stops, p0, p1, ratio, spread } = &d.paint {
+        } else if let Paint::Grad { kind, stops, p0, p1, ratio, spread, focus } = &d.paint {
             let v = *p1 - *p0;
             let r = if *kind == GradKind::Radial { *ratio } else { 1. };
             let m = Affine::new([v.x, v.y, -v.y * r, v.x * r, p0.x, p0.y]);
             let g = if m.determinant().abs() > 1e-12 { m.inverse() } else { Affine::IDENTITY };
             gl.uniform_1_i32(u("uK"), 1 + *kind as i32);
             gl.uniform_1_i32(u("uS"), *spread as i32);
+            let f = inside(*focus);
+            gl.uniform_2_f32(u("uF"), f.x as f32, f.y as f32);
             gl.uniform_matrix_3_f32_slice(u("uG"), false, &m3(g));
             let n = stops.len().min(MAX);
             let c: Vec<f32> = stops[..n].iter().flat_map(|s| proofed(&s.color, proof)).collect();

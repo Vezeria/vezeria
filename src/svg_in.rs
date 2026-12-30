@@ -183,6 +183,28 @@ fn rules<'a>(mut s: &'a str, o: &mut Vec<Rule<'a>>) {
         s = body.get(e + 1..).unwrap_or("");
     }
 }
+/// Primo pezzo di un elenco separato da virgole, e il resto.
+fn first(s: &str) -> (&str, &str) { let e = until(s, &[',']); (s[..e].trim(), s.get(e + 1..).unwrap_or("").trim()) }
+/// Risolve ciò che dipende da dove si guarda il disegno: `light-dark(chiaro, scuro)` vale il primo, `env(nome, riserva)` la riserva.
+fn settle(v: &str) -> String {
+    let mut v = v.to_string();
+    for (f, dark) in [("light-dark(", false), ("env(", true)] {
+        for _ in 0..16 {
+            let Some(a) = v.find(f) else { break };
+            let b = a + f.len();
+            let e = b + until(&v[b..], &[')']);
+            let (x, y) = first(&v[b..e]);
+            let w = if dark { y } else { x }.to_string();
+            v.replace_range(a..(e + 1).min(v.len()), &w);
+        }
+    }
+    v.trim().into()
+}
+/// Un browser che non capisce un colore salta la dichiarazione, e resta valida quella scritta prima.
+fn understood(k: &str, v: &str) -> bool {
+    !matches!(k, "fill" | "stroke" | "color" | "stop-color") || matches!(v, "inherit" | "unset" | "initial") || v.eq_ignore_ascii_case("currentcolor")
+        || (k == "fill" || k == "stroke") && (v == "none" || v.contains("url(") || v.starts_with("context-")) || parse_css(v).is_some()
+}
 /// `var(--nome, riserva)`.
 fn vars(v: &str, c: &Css) -> String {
     let mut v = v.to_string();
@@ -233,9 +255,13 @@ impl<'a, 'i> In<'a, 'i> {
         for d in self.sheet.iter().filter(|r| r.sel.matches(&El(x))).flat_map(|r| &r.set).copied().chain(decls(&style)) { if d.2 { late.push(d) } else { early.push(d) } }
         early.extend(late);
         early.iter().filter(|d| d.0.starts_with("--")).for_each(|d| drop(c.insert(d.0.into(), d.1.into())));
-        for (k, v, _) in early { if v.contains("var(") { let v = vars(v, &c); if v.is_empty() { continue } put(&mut own, k, &v) } else { put(&mut own, k, v) } }
+        own.values_mut().filter(|v| v.contains('(')).for_each(|v| *v = settle(&vars(v, &c)));
+        for (k, v, _) in early {
+            let v = if v.contains('(') { settle(&vars(v, &c)) } else { v.to_string() };
+            if !v.is_empty() && understood(k, &v) { put(&mut own, k, &v) }
+        }
         own.retain(|k, v| {
-            if v == "inherit" { match parent.get(k) { Some(p) => *v = p.clone(), None => return false } }
+            if v == "inherit" || v == "unset" { match parent.get(k) { Some(p) => *v = p.clone(), None => return false } }
             true
         });
         if own.get("color").is_some_and(|v| v.eq_ignore_ascii_case("currentcolor")) { own.remove("color"); }
@@ -249,7 +275,8 @@ impl<'a, 'i> In<'a, 'i> {
             own.insert("font-size".into(), z.to_string());
         }
         // ciò che non è un colore si ignora, come fanno i browser
-        own.retain(|k, v| !matches!(k.as_str(), "fill" | "stroke") || v == "none" || v.contains("url(") || v.eq_ignore_ascii_case("currentcolor") || v.starts_with("context-") || parse_css(v).is_some());
+        for (k, v) in [("fill", "black"), ("stroke", "none")] { if let Some(o) = own.get_mut(k).filter(|o| *o == "initial") { *o = v.into() } }
+        own.retain(|k, v| understood(k, v));
         c.extend(own);
         c
     }
@@ -348,7 +375,7 @@ impl<'a, 'i> In<'a, 'i> {
         let at = |k: &str| chain.iter().filter(|c| c.tag_name() == g.tag_name() || k.len() > 2).find_map(|c| c.attribute(k));
         let user = at("gradientUnits") == Some("userSpaceOnUse");
         let (vp, dg) = (self.vp, self.diag());
-        let f = |k: &str, d: f64| at(k).map(|v| len(v, if !user { 1. } else { match k { "x1" | "x2" | "cx" => vp.0, "y1" | "y2" | "cy" => vp.1, _ => dg } })).unwrap_or(d);
+        let f = |k: &str, d: f64| at(k).map(|v| len(v, if !user { 1. } else { match k { "x1" | "x2" | "cx" | "fx" => vp.0, "y1" | "y2" | "cy" | "fy" => vp.1, _ => dg } })).unwrap_or(d);
         let mut m = sound(transform(at("gradientTransform").unwrap_or("")));
         // una linea dritta non ha un riquadro in cui stendere il gradiente
         if !user && (bb.width() <= 0. || bb.height() <= 0.) { return None }
@@ -376,7 +403,9 @@ impl<'a, 'i> In<'a, 'i> {
             return stops.pop().map(|s| Paint::Solid(s.color));
         }
         let spread = match at("spreadMethod") { Some("repeat") => Spread::Repeat, Some("reflect") => Spread::Reflect, _ => Spread::Pad };
-        let mut p = Paint::Grad { kind, stops, p0, p1, ratio: 1., spread };
+        // il fuoco, in raggi dal centro
+        let focus = if kind == GradKind::Radial { inside((Point::new(f("fx", p0.x), f("fy", p0.y)) - p0) / (p1.x - p0.x)) } else { Vec2::ZERO };
+        let mut p = Paint::Grad { kind, stops, p0, p1, ratio: 1., spread, focus };
         if kind == GradKind::Linear {
             // con scale non uniformi le isolinee restano perpendicolari nello spazio d'origine
             let d = p1 - p0;
@@ -664,7 +693,7 @@ impl<'a, 'i> In<'a, 'i> {
                 let (rx, ry) = (rx.or(ry).unwrap_or(0.).min(w / 2.), ry.or(rx).unwrap_or(0.).min(h / 2.));
                 if (rx - ry).abs() < 1e-9 * w.max(h) || rx == 0. || ry == 0. { Kind::Rect { x: at("x"), y: at("y"), w, h, r: if rx == 0. || ry == 0. { 0. } else { rx } } } else {
                     // angoli ellittici: un rettangolo coi raggi uguali, poi schiacciato
-                    let b = Rect::new(0., 0., w / rx, h / ry).to_rounded_rect(1.).to_path(1e-4);
+                    let b = round_rect(Rect::new(0., 0., w / rx, h / ry), 1., 1e-4);
                     Kind::Path(bez_to_subs(&(Affine::translate((at("x"), at("y"))) * Affine::scale_non_uniform(rx, ry) * b)))
                 }
             }

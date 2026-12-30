@@ -15,7 +15,7 @@ fn star(x: f64, y: f64, r: f64, st: Style) -> Node { Node::new("s", Kind::Star {
 fn line(k: Color, w: f64) -> Stroke { Stroke::new(k, w) }
 fn strk(s: Stroke) -> AppItem { AppItem::stroke(s) }
 fn grad(kind: GradKind, st: &[(f32, Color)], p0: (f64, f64), p1: (f64, f64)) -> Paint {
-    Paint::Grad { kind, stops: st.iter().map(|s| Stop { t: s.0, color: s.1.clone() }).collect(), p0: p0.into(), p1: p1.into(), ratio: 1., spread: Spread::Pad }
+    Paint::Grad { kind, stops: st.iter().map(|s| Stop { t: s.0, color: s.1.clone() }).collect(), p0: p0.into(), p1: p1.into(), ratio: 1., spread: Spread::Pad, focus: kurbo::Vec2::ZERO }
 }
 fn free(x: f64, y: f64, s: f64) -> Paint { Paint::Freeform(vec![(Point::new(x - s, y - s), c(255, 60, 250)), (Point::new(x + s, y - s), c(255, 205, 60)), (Point::new(x, y + s), c(60, 200, 90))]) }
 fn diff(x: f64, y: f64, s: f64) -> Paint { Paint::Diffusion(vec![DiffCurve { path: SubPath { nodes: vec![PNode::corner(Point::new(x - s, y - s)), PNode::corner(Point::new(x + s, y + s))], closed: false }, left: c(255, 90, 40), right: c(40, 60, 200) }]) }

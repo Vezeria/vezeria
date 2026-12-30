@@ -92,6 +92,7 @@ fn edit(d0: &Doc) -> Result<(), String> {
         let _ = ops::along_line(d, &closed, true);
         Ok(())
     })?;
+    run("aggiusta forme", &|d| { for i in &some { let _ = crate::tidy::tidy(d, *i, &Default::default()); } Ok(()) })?;
     run("incroci", &|d| { ops::crossing(d, r.center()); Ok(()) })
 }
 fn one(p: &Path) -> (String, [f64; 5], String) {
@@ -195,6 +196,63 @@ fn css() {
     // sfumatura che svanisce in una maschera
     let d = open("<linearGradient id='g'><stop stop-color='#fff'/><stop offset='1'/></linearGradient><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='200' height='200'><rect width='200' height='200' fill='url(#g)'/></mask><rect width='200' height='200' mask='url(#m)'/>");
     assert!(at(&d, 5, 100)[0] < 40 && at(&d, 195, 100)[0] > 215);
+}
+/// Un colore che non si capisce non cancella quello scritto prima; quelli di CSS 4 si leggono.
+#[test]
+fn modern_colors() {
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+    let on = |attr: &str| at(&open(&format!("<g style='--d: light-dark(rgb(0, 128, 0), var(--x, #fff))'><rect width='200' height='200' {attr}/></g>")), 100, 100);
+    let green = [0, 128, 0];
+    for a in [
+        "style='fill: light-dark(green, #fff)'", "style='fill: green; fill: light-dark(var(--no, rgb(0, 128, 0)), var(--k, #121212))'", "style='fill: var(--d)'",
+        "style='fill: green; fill: color(prophoto-rgb 1 0 0)'", "style='fill: green; fill: color-mix(in lab, red, blue)'", "fill='green' style='fill: boh(1, 2)'",
+        "fill='env(--c, green)'", "fill='light-dark(green, red)'", "style='fill: hwb(120 0% 49.8%)'", "style='fill: color(srgb 0 0.50196 0 / 100%)'",
+        "style='fill: oklab(51.975% -0.1403 0.10768)'", "style='fill: oklch(51.975% 0.17686 142.495)'", "style='fill: lab(46.2775% -47.5521 48.5837)'", "style='fill: lch(46.2775% 67.9892 134.3912)'",
+    ] { assert!(near(on(a), green), "{a}: {:?}", on(a)) }
+    // arancione di un logo vero, scritto due volte
+    assert!(near(on("style='fill:#000;fill:color(display-p3 0.9059 0.2824 0.1059)'"), [251, 53, 0]), "{:?}", on("style='fill:#000;fill:color(display-p3 0.9059 0.2824 0.1059)'"));
+    assert_eq!(at(&open("<linearGradient id='g'><stop stop-color='red' style='stop-color:green;stop-color:boh()'/><stop offset='1' stop-color='green'/></linearGradient><rect width='200' height='200' fill='url(#g)'/>"), 5, 100), green);
+    assert_eq!(on("style='fill: none; fill: boh()'"), [255; 3]);
+}
+/// Il punto luce resta al suo posto dopo una trasformazione qualsiasi, salvando, riaprendo e in ogni modo di disegnare.
+#[test]
+fn gradient_focus() {
+    let body = |t: &str| format!("<radialGradient id='g' gradientUnits='userSpaceOnUse' cx='100' cy='100' r='80' fx='130' fy='60' gradientTransform='{t}'><stop stop-color='#fff'/><stop offset='1'/></radialGradient><rect width='200' height='200' fill='url(#g)'/>");
+    for t in ["", "translate(40 30) scale(.6 .8)", "matrix(.7 .3 -.5 .6 60 5)", "matrix(-.8 .1 .4 .7 140 10)", "rotate(35 100 100) scale(1 .5) translate(0 100)"] {
+        let d = open(&body(t));
+        let m = svg_in::transform(t);
+        // la luce è dove cade il fuoco, il nero dove cade il cerchio
+        let f = m * Point::new(130., 60.);
+        assert!(at(&d, f.x as u32, f.y as u32)[0] > 235, "{t}: {:?}", at(&d, f.x as u32, f.y as u32));
+        let mut seen = 0;
+        for k in 0..24 {
+            let e = Point::new(100., 100.) + Vec2::from_angle(k as f64 * std::f64::consts::TAU / 24.) * 80.;
+            // a metà strada tra fuoco e bordo il grigio è a metà
+            let q = m * Point::new(130., 60.).lerp(e, 0.5);
+            if q.x < 1. || q.y < 1. || q.x > 198. || q.y > 198. { continue }
+            let c = at(&d, q.x as u32, q.y as u32)[0];
+            assert!(c.abs_diff(128) < 14, "{t} {k}: {c}");
+            seen += 1;
+        }
+        assert!(seen > 8);
+        let a = draw(&d, 200, 200).unwrap();
+        let (q, _) = svg_in::import(&svg_out::export(&d, None, None)).unwrap();
+        assert!(differ(&a, &draw(&q, 200, 200).unwrap()) < 0.1, "{t}");
+        assert!(svg_out::restore(&svg_out::export(&d, Some(&Default::default()), None)).unwrap().is_some_and(|q| q.doc == d));
+    }
+    // un fuoco fuori dal cerchio si ferma appena dentro; senza fuoco resta tutto al centro
+    draw(&open(&body("").replace("fx='130'", "fx='900'")), 200, 200).unwrap();
+    assert!(at(&open(&body("").replace("fx='130' fy='60'", "")), 100, 100)[0] > 250);
+}
+/// I trattini di un rettangolo arrotondato partono dal lato alto, dopo l'angolo.
+#[test]
+fn dashed_rounded_rect() {
+    for r in ["rx='20'", "rx='20' ry='30'", "rx='50' ry='50'"] {
+        let d = open(&format!("<rect x='50' y='50' width='100' height='100' {r} fill='none' stroke='#000' stroke-width='6' stroke-dasharray='12 400'/>"));
+        let x = if r.contains("rx='50'") { 100 } else { 70 };
+        assert!(at(&d, x + 5, 50)[0] < 60, "{r}");
+        for (x, y) in [(50, 100), (x - 6, 51), (x + 20, 50), (100, 150)] { assert!(at(&d, x, y)[0] > 200, "{r} {x} {y}") }
+    }
 }
 #[test]
 fn wild() {

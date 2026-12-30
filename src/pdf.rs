@@ -135,7 +135,7 @@ impl W {
         format!("q {} cm /X{i} Do Q\n", nums(&m))
     }
     fn shading(&mut self, p: &Paint) -> Option<(usize, Affine)> {
-        let Paint::Grad { kind, stops, p0, p1, ratio, spread } = p else { return None };
+        let Paint::Grad { kind, stops, p0, p1, ratio, spread, focus } = p else { return None };
         if *kind == GradKind::Conic || *spread != Spread::Pad || stops.len() < 2 || stops.iter().any(|s| s.color.a < 1.) {
             return None;
         }
@@ -171,7 +171,7 @@ impl W {
         } else {
             Affine::IDENTITY
         };
-        let (ty, co) = if *kind == GradKind::Radial { (3, "0 0 0 0 0 1".to_string()) } else { (2, nums(&[p0.x, p0.y, p1.x, p1.y])) };
+        let (ty, co) = if *kind == GradKind::Radial { { let f = inside(*focus); (3, format!("{} 0 0 0 1", nums(&[f.x, f.y]))) } } else { (2, nums(&[p0.x, p0.y, p1.x, p1.y])) };
         let i = self.add(format!("<</ShadingType {ty}/ColorSpace {cs}/Coords[{co}]/Function {func}/Extend[true true]>>"));
         self.sh.push((format!("H{i}"), i));
         Some((i, m))

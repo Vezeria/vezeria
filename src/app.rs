@@ -32,6 +32,8 @@ pub struct Tab {
     pub sel: Vec<Id>,
     pub nsel: Vec<(Id, usize)>,
     pub layer: Id,
+    /// livelli scelti insieme nel pannello: si legge con `picked_layers`
+    pub lsel: Vec<Id>,
     pub scene: Arc<Scene>,
     pub rev: u64,
     sent: (u64, i32),
@@ -55,7 +57,7 @@ impl Tab {
         let layer = doc.layers.last().map(|l| l.id).unwrap_or(0);
         Tab {
             uid: new_id(), doc, repo, undo: vec![], redo: vec![], cut: false, path, dirty: false, zoom: 1., pan: Vec2::ZERO, fit: true, sel: vec![], nsel: vec![],
-            layer, scene: Default::default(), rev: 1, sent: (0, 0), last: Default::default(), diff: None, pat: None, pat_rev: 0,
+            layer, lsel: vec![], scene: Default::default(), rev: 1, sent: (0, 0), last: Default::default(), diff: None, pat: None, pat_rev: 0,
         }
     }
     pub fn title(&self) -> String {
@@ -822,7 +824,7 @@ impl App {
                 if it(ui, tr("ui.release_direct_crop"), "") { self.edit_sel(tr("ui.release_crop"), |n| n.crop = None) }
                 ui.separator();
                 for (n, k, h) in [(tr("ui.bring_to_front"), "Ctrl+Shift+]", 3), (tr("ui.bring_forward"), "Ctrl+]", 2), (tr("ui.send_backward"), "Ctrl+[", 1), (tr("ui.send_to_back"), "Ctrl+Shift+[", 0)] {
-                    if it(ui, n, k) { self.act(n, |d, s| { ops::order(d, s, h); None }) }
+                    if it(ui, n, k) { self.order(h, false) }
                 }
                 ui.separator();
                 if it(ui, tr("ui.flip_horizontally"), "") { self.flip(true) }
@@ -994,7 +996,7 @@ impl App {
             self.raw_change(tr("ui.net_clear_region"), |d| d.edit(id, |n| if let Kind::Net(n) = &mut n.kind { n.faces[k].paint = None }));
             return;
         }
-        self.act(tr("ui.delete"), |d, s| { ops::delete(d, s); Some(vec![]) })
+        if !self.delete_layers(false) { self.act(tr("ui.delete"), |d, s| { ops::delete(d, s); Some(vec![]) }) }
     }
     pub fn select_all(&mut self) {
         let t = self.tab();
@@ -1183,7 +1185,7 @@ impl App {
         if k(c, Key::Plus) || k(c, Key::Equals) { if many { self.boolean(Op::Union, tr("ui.union")) } else { self.zoom_to(self.t().zoom * 1.25) } }
         if k(c, Key::Minus) { if many { self.boolean(Op::Difference, tr("ui.difference")) } else { self.zoom_to(self.t().zoom / 1.25) } }
         for (m, q, h) in [(cs, Key::CloseBracket, 3), (c, Key::CloseBracket, 2), (cs, Key::OpenBracket, 0), (c, Key::OpenBracket, 1)] {
-            if k(m, q) { self.act(tr("ui.order"), |d, s| { ops::order(d, s, h); None }) }
+            if k(m, q) { self.order(h, false) }
         }
         if k(c, Key::L) { self.simplify() }
         if k(c, Key::Num0) { self.tab().fit = true }

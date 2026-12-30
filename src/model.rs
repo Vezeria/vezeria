@@ -92,8 +92,9 @@ pub struct DiffCurve {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Paint {
     Solid(Color),
-    /// p0->p1: asse (lineare), centro->raggio (radiale), centro->direzione (conica)
-    Grad { kind: GradKind, stops: Vec<Stop>, p0: Point, p1: Point, #[serde(default = "one")] ratio: f64, spread: Spread },
+    /// p0->p1: asse (lineare), centro->raggio (radiale), centro->direzione (conica).
+    /// `focus`: nella radiale, da dove parte il primo colore. Zero è il centro; la misura è il raggio, lungo l'asse e di traverso.
+    Grad { kind: GradKind, stops: Vec<Stop>, p0: Point, p1: Point, #[serde(default = "one")] ratio: f64, spread: Spread, #[serde(default, skip_serializing_if = "centred")] focus: Vec2 },
     /// Gradiente a punti liberi
     Freeform(Vec<(Point, Color)>),
     Diffusion(Vec<DiffCurve>),
@@ -102,6 +103,34 @@ pub enum Paint {
 }
 fn one() -> f64 {
     1.0
+}
+fn centred(f: &Vec2) -> bool {
+    *f == Vec2::ZERO
+}
+/// Un fuoco sul bordo o fuori non ha un disegno definito: si tiene appena dentro.
+pub fn inside(f: Vec2) -> Vec2 {
+    let l = f.hypot();
+    if !l.is_finite() { Vec2::ZERO } else if l > 0.99 { f * (0.99 / l) } else { f }
+}
+/// Posizione nella sfumatura radiale di un punto `q`, con il centro in zero e il raggio lungo uno.
+pub fn radial_at(q: Vec2, focus: Vec2) -> f64 {
+    let d = q - focus;
+    let (k, a) = (focus.dot(d), 1. - focus.hypot2());
+    if a >= 1. { d.hypot() } else { (k + (k * k + d.hypot2() * a).max(0.).sqrt()) / a.max(1e-6) }
+}
+/// Rettangolo arrotondato che comincia dove dice SVG: in alto a sinistra, dopo l'angolo. Da lì partono i trattini.
+pub fn round_rect(rc: Rect, r: f64, tol: f64) -> BezPath {
+    let b = rc.to_rounded_rect(r).to_path(tol);
+    let e = b.elements();
+    let (Some(PathEl::MoveTo(from)), Some(i)) = (e.first().copied(), e.iter().position(|e| matches!(e, PathEl::LineTo(_)))) else { return b };
+    let Some(st) = e[i - 1].end_point() else { return b };
+    let mut o = BezPath::new();
+    o.move_to(st);
+    e[i..].iter().filter(|e| !matches!(e, PathEl::ClosePath)).for_each(|e| o.push(*e));
+    if e[i..].iter().rev().find_map(|e| e.end_point()).is_some_and(|p| (p - from).hypot() > 1e-9) { o.line_to(from) }
+    e[1..i].iter().for_each(|e| o.push(*e));
+    o.close_path();
+    o
 }
 fn four() -> f64 {
     4.0
@@ -128,15 +157,28 @@ impl Paint {
     pub fn transform(&mut self, a: Affine) {
         match self {
             Paint::Solid(_) => {}
-            Paint::Grad { p0, p1, ratio, kind, .. } => {
+            Paint::Grad { p0, p1, ratio, kind, focus, .. } => {
                 if *kind == GradKind::Radial {
                     let d = *p1 - *p0;
                     let q = *p0 + Vec2::new(-d.y, d.x) * *ratio;
-                    let (n0, n1, nq) = (a * *p0, a * *p1, a * q);
-                    let l = (n1 - n0).hypot();
-                    if l > 1e-9 {
-                        *ratio = (nq - n0).hypot() / l;
+                    let n0 = a * *p0;
+                    let (mut u, mut v) = (a * *p1 - n0, a * q - n0);
+                    if u.dot(v).abs() > 1e-9 * (u.hypot2() + v.hypot2()) {
+                        // inclinata: gli assi dell'ellisse non sono più questi due, si ruota il cerchio finché tornano perpendicolari
+                        let mut k = (2. * u.dot(v)).atan2(u.hypot2() - v.hypot2()) / 2.;
+                        // dei due assi si tiene quello più vicino alla maniglia di prima
+                        if k.abs() > std::f64::consts::FRAC_PI_4 { k -= std::f64::consts::FRAC_PI_2.copysign(k) }
+                        let (s, c) = k.sin_cos();
+                        (u, v) = (u * c + v * s, v * c - u * s);
+                        *focus = Vec2::new(focus.x * c + focus.y * s, focus.y * c - focus.x * s);
                     }
+                    let l = u.hypot();
+                    if l > 1e-9 {
+                        *ratio = v.hypot() / l;
+                    }
+                    if u.cross(v) < 0. { focus.y = -focus.y }
+                    (*p0, *p1) = (n0, n0 + u);
+                    return;
                 }
                 *p0 = a * *p0;
                 *p1 = a * *p1;
@@ -827,7 +869,7 @@ impl Node {
             Kind::Rect { x, y, w, h, r } => {
                 let rc = Rect::new(*x, *y, x + w, y + h);
                 if *r > 0. {
-                    rc.to_rounded_rect(r.min(w.abs() / 2.).min(h.abs() / 2.)).to_path(0.01)
+                    round_rect(rc, r.min(w.abs() / 2.).min(h.abs() / 2.), 0.01)
                 } else {
                     rc.to_path(0.1)
                 }

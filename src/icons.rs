@@ -4,7 +4,7 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
     Select, Node, Pen, Pencil, Brush, Line, Rect, Ellipse, Star, Spiral, Text, Gradient, Bucket, Width, Crop, Build, Knife,
-    Eraser, Blend, Decorate, Weave, Persp, Picker, SameColor, Measure, Board, Hand, Zoom, Flush,
+    Eraser, Blend, Decorate, Weave, Persp, Picker, SameColor, Measure, Board, Hand, Zoom, Tidy,
 }
 pub struct Info {
     pub t: Tool,
@@ -46,7 +46,7 @@ pub static TOOLS: &[Info] = &[
     i(Board, "tool.board", "", "tool.board.hint", "M6 3V21M18 3V21M3 6H21M3 18H21"),
     i(Hand, "tool.hand", "H", "tool.hand.hint", "M7 12V7C7 5.500 9 5.500 9 7V11V5C9 3.500 11.300 3.500 11.300 5V11V4.500C11.300 3 13.600 3 13.600 4.500V11V6C13.600 4.700 15.800 4.700 15.800 6V14L17.500 12C18.600 11 20 12 19 13.500L15.500 19C14.500 20.500 13 21 11.500 21C8.500 21 7 19 7 16Z"),
     i(Zoom, "tool.zoom", "Z", "tool.zoom.hint", "M4 10.500C4 7 7 4 10.500 4C14 4 17 7 17 10.500C17 14 14 17 10.500 17C7 17 4 14 4 10.500ZM15.500 15.500L21 21M7.500 10.500H13.500M10.500 7.500V13.500"),
-    i(Flush, "tool.flush", "R", "tool.flush.hint", "M4 20L13 11M15 3V7M13 5H17M20 8V12M18 10H22M8 4V6M7 5H9M18 16V18M17 17H19M11.500 9.500L14.500 12.500"),
+    i(Tidy, "tool.tidy", "R", "tool.tidy.hint", "M4 20L13 11M15 3V7M13 5H17M20 8V12M18 10H22M8 4V6M7 5H9M18 16V18M17 17H19M11.500 9.500L14.500 12.500"),
 ];
 pub fn icon(i: &Info) -> &'static str {
     i.d

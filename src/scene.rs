@@ -270,13 +270,13 @@ pub fn paint_tex(p: &Paint, r: Rect, proof: &Proof, res: f64) -> Option<(Arc<Tex
     Some((Arc::new(Tex { w: w as u32, h: h as u32, px }), r))
 }
 fn grad_at(p: &Paint, st: &[(f32, [f32; 4])], q: Point) -> [f32; 4] {
-    let Paint::Grad { kind, p0, p1, ratio, spread, .. } = p else { return [0.; 4] };
+    let Paint::Grad { kind, p0, p1, ratio, spread, focus, .. } = p else { return [0.; 4] };
     let d = *p1 - *p0;
     let l2 = d.hypot2().max(1e-12);
     let v = q - *p0;
     let mut t = match kind {
         GradKind::Linear => v.dot(d) / l2,
-        GradKind::Radial => (v.dot(d) / l2).hypot(d.cross(v) / l2 / ratio.max(1e-6)),
+        GradKind::Radial => radial_at(Vec2::new(v.dot(d) / l2, d.cross(v) / l2 / ratio.max(1e-6)), inside(*focus)),
         GradKind::Conic => (d.cross(v).atan2(d.dot(v)) / std::f64::consts::TAU).rem_euclid(1.),
     } as f32;
     t = match spread {
@@ -682,7 +682,7 @@ fn leaf(cx: &Ctx, n: &Node, tol: f64, world: Affine) -> Vec<Cmd> {
                 let mut clear = sh.clone();
                 clear.a = 0.;
                 let g = |a: Color, b: Color, p1: Point| Paint::Grad {
-                    kind: GradKind::Linear, stops: vec![Stop { t: 0., color: a }, Stop { t: 1., color: b }], p0: l0, p1, ratio: 1., spread: Spread::Pad,
+                    kind: GradKind::Linear, stops: vec![Stop { t: 0., color: a }, Stop { t: 1., color: b }], p0: l0, p1, ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO,
                 };
                 // ombra proiettata sulla parte ferma, poi il retro
                 let cast = geom::boolean(&geom::to_poly(&keep, false), &geom::to_poly(&geom::offset(&flap, (l1 - l0).hypot() * 0.12), false), Op::Intersect);

@@ -43,7 +43,13 @@ pub struct Panels {
     right: bool,
     spot: String,
     rename: Option<(Id, String)>,
-    drag: Option<Id>,
+    /// righe dell'elenco che si stanno trascinando
+    drag: Vec<Id>,
+    base: crate::rows::Base,
+    /// riga dei livelli sotto il mouse, e ciò che accende sulla tela
+    pub over: Option<Id>,
+    pub glow: crate::thumbs::Glow,
+    thumbs: crate::thumbs::Thumbs,
     closed: std::collections::HashSet<Id>,
     msg: String,
     branch: String,
@@ -73,7 +79,7 @@ impl Default for Panels {
     fn default() -> Self {
         Panels {
             bottom: None, item: None, stop: 0, width_base: None, mode: Mode::Hsv, tab1: 0, tab2: 0, tab3: 0, hist: Default::default(), open: Default::default(), right: true, spot: tr("ui.spot_name_sample").into(),
-            rename: None, drag: None, closed: Default::default(), msg: String::new(), branch: String::new(), conflicts: vec![], dist: 50.,
+            rename: None, drag: vec![], base: None, over: None, glow: Default::default(), thumbs: Default::default(), closed: Default::default(), msg: String::new(), branch: String::new(), conflicts: vec![], dist: 50.,
             font: String::new(), cell: None, next: None, prop: Prop::W, expr: String::new(), gpan: egui::Vec2::ZERO, wire: None, gsel: Default::default(), gmark: None, gkey: false, gz: 1., gspot: egui::Vec2::ZERO, optical: false, to_board: false,
         }
     }
@@ -183,6 +189,7 @@ impl App {
                 Bottom::Sheet => self.sheet_panel(ui),
             });
         }
+        self.pn.over = None;
         if !self.pn.right { return }
         let f = egui::Frame::new().fill(Color32::from_gray(56));
         egui::SidePanel::right("pannelli").resizable(true).default_width(316.).width_range(270. ..=460.).frame(f).show(ctx, |ui| {
@@ -199,6 +206,7 @@ impl App {
             });
             egui::TopBottomPanel::bottom("p3").resizable(true).default_height(h * 0.34).height_range(120. ..=(h - 420.).max(121.)).frame(f).show_inside(ui, |ui| {
                 icon_tabs(ui, &mut self.pn.tab3, &[(icons::LAYERS, tr("ui.layers")), (icons::WATCH, tr("ui.history")), (icons::CARD, tr("ui.versions")), (icons::PAGE_PLUS, tr("ui.artboards"))]);
+                self.pn.over = None;
                 match self.pn.tab3 {
                     0 => self.layers(ui),
                     k => { pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s3").auto_shrink(false).show(ui, |ui| match k { 1 => self.history_panel(ui), 2 => self.versions(ui), _ => self.boards(ui) })); }
@@ -400,7 +408,7 @@ impl App {
                 if ui.selectable_label(matches!(&p, Paint::Grad { kind, .. } if *kind == g), n).clicked() {
                     let (p0, p1) = if g == GradKind::Linear { (Point::new(bb.x0, bb.center().y), Point::new(bb.x1, bb.center().y)) } else { (bb.center(), Point::new(bb.x1, bb.center().y)) };
                     let stops = if let Paint::Grad { stops, .. } = &p { stops.clone() } else { vec![Stop { t: 0., color: c.clone() }, Stop { t: 1., color: e.clone() }] };
-                    np = Paint::Grad { kind: g, stops, p0, p1, ratio: 1., spread: Spread::Pad };
+                    np = Paint::Grad { kind: g, stops, p0, p1, ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO };
                     self.cv.gmode = GMode::Kind(g);
                 }
             }
@@ -423,7 +431,7 @@ impl App {
         match &mut np {
             Paint::Pattern { .. } => {}
             Paint::Solid(c) => drop(ui.horizontal(|ui| { ui.label(tr("ui.color")); swatch(ui, c) })),
-            Paint::Grad { stops, spread, kind, ratio, .. } => {
+            Paint::Grad { stops, spread, kind, ratio, focus, .. } => {
                 let mut del = None;
                 let n = stops.len();
                 for (i, s) in stops.iter_mut().enumerate() {
@@ -447,7 +455,16 @@ impl App {
                     egui::ComboBox::from_id_salt("spread").width(80.).selected_text([tr("ui.pad"), tr("ui.repeat"), tr("ui.reflect")][*spread as usize]).show_ui(ui, |ui| for (s, n) in [(Spread::Pad, tr("ui.pad")), (Spread::Repeat, tr("ui.repeat")), (Spread::Reflect, tr("ui.reflect"))] { ui.selectable_value(spread, s, n); });
                 });
                 stops.sort_by(|a, b| a.t.total_cmp(&b.t));
-                if *kind == GradKind::Radial { ui.horizontal(|ui| { ui.label(tr("ui.squash")); ui.add(egui::DragValue::new(ratio).range(0.05..=20.).speed(0.01)) }); }
+                if *kind == GradKind::Radial {
+                    ui.horizontal(|ui| { ui.label(tr("ui.squash")); ui.add(egui::DragValue::new(ratio).range(0.05..=20.).speed(0.01)) });
+                    ui.horizontal(|ui| {
+                        ui.label(tr("ui.focus")).on_hover_text(tr("ui.focus_hint"));
+                        let (mut x, mut y) = (focus.x * 100., focus.y * 100.);
+                        let a = ui.add(egui::DragValue::new(&mut x).range(-99. ..=99.).suffix("%").max_decimals(0)).on_hover_text(tr("ui.focus_hint")).changed();
+                        let b = ui.add(egui::DragValue::new(&mut y).range(-99. ..=99.).suffix("%").max_decimals(0)).on_hover_text(tr("ui.focus_hint")).changed();
+                        if a || b { *focus = inside(kurbo::Vec2::new(x, y) / 100.) }
+                    });
+                }
             }
             Paint::Freeform(v) => {
                 let (mut del, n) = (None, v.len());
@@ -923,10 +940,10 @@ impl App {
                 self.tab().layer = id;
             }
             if icons::button(ui, icons::FOLDER, 22., false, tr("ui.group_the_selection")).clicked() { self.act(tr("ui.group"), |d, s| ops::group(d, s, false).map(|i| vec![i])) }
-            if icons::button(ui, icons::UP, 22., false, tr("ui.bring_forward")).clicked() { self.act(tr("ui.order"), |d, s| { ops::order(d, s, 2); None }) }
-            if icons::button(ui, icons::DOWN, 22., false, tr("ui.send_backward")).clicked() { self.act(tr("ui.order"), |d, s| { ops::order(d, s, 1); None }) }
+            if icons::button(ui, icons::UP, 22., false, tr("ui.bring_forward")).clicked() { self.order(2, true) }
+            if icons::button(ui, icons::DOWN, 22., false, tr("ui.send_backward")).clicked() { self.order(1, true) }
             if icons::button(ui, icons::TRASH, 22., false, tr("ui.delete_the_selection")).clicked() {
-                if self.t().sel.is_empty() { let l = self.t().layer; self.change(tr("ui.delete_layer"), |d| ops::delete(d, &[l])) } else { self.act(tr("ui.delete"), |d, s| { ops::delete(d, s); Some(vec![]) }) }
+                if !self.delete_layers(true) { self.act(tr("ui.delete"), |d, s| { ops::delete(d, s); Some(vec![]) }) }
             }
         });
         let mut rows: Vec<(Arc<Node>, usize)> = vec![];
@@ -937,7 +954,11 @@ impl App {
             }
         }
         rec(&self.t().doc.layers, 0, &self.pn.closed, &mut rows);
-        let h = 24.;
+        let list: Vec<Id> = rows.iter().map(|r| r.0.id).collect();
+        if !ui.input(|i| i.modifiers.shift) { self.pn.base = None }
+        let picked = self.t().picked_layers();
+        let h = 30.;
+        let ppp = ui.ctx().pixels_per_point();
         let mut drop_at: Option<(Id, u8)> = None;
         let released = ui.input(|i| i.pointer.any_released());
         ui.spacing_mut().item_spacing.y = 1.;
@@ -945,27 +966,30 @@ impl App {
             let id = n.id;
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click_and_drag());
             let t = self.t();
-            let on = t.sel.contains(&id) || (n.is_layer() && t.sel.is_empty() && t.layer == id);
+            let on = t.sel.contains(&id) || picked.contains(&id);
             let p = ui.painter().clone();
             p.rect_filled(r, 0., if on { Color32::from_rgb(44, 82, 130) } else if resp.hovered() { Color32::from_gray(70) } else { Color32::from_gray(if n.is_layer() { 62 } else { 56 }) });
             let cell = |x: f32, k: &str| { let b = egui::Rect::from_min_size(pos2(x, r.min.y), vec2(20., h)); (b, ui.interact(b, ui.id().with((id, k)), Sense::click())) };
             let (eb, er) = cell(r.min.x + 4., "occhio");
-            if n.visible { icons::draw(&p, eb.shrink2(vec2(2., 4.)), icons::EYE, Color32::from_gray(200)) }
+            if n.visible { icons::draw(&p, eb.shrink2(vec2(2., 7.)), icons::EYE, Color32::from_gray(200)) }
             let (lb, lr) = cell(r.min.x + 25., "lucchetto");
-            if n.locked { icons::draw(&p, lb.shrink2(vec2(3., 5.)), icons::LOCK, Color32::from_gray(220)) } else if resp.hovered() || lr.hovered() { icons::draw(&p, lb.shrink2(vec2(3., 5.)), icons::LOCK, Color32::from_gray(100)) }
-            let x = r.min.x + 48. + *depth as f32 * 13.;
+            if n.locked { icons::draw(&p, lb.shrink2(vec2(3., 8.)), icons::LOCK, Color32::from_gray(220)) } else if resp.hovered() || lr.hovered() { icons::draw(&p, lb.shrink2(vec2(3., 8.)), icons::LOCK, Color32::from_gray(100)) }
+            if self.pn.drag.is_empty() && (resp.contains_pointer() || er.contains_pointer() || lr.contains_pointer()) { self.pn.over = Some(id) }
+            let x = r.min.x + 46. + *depth as f32 * 13.;
             if n.children().is_some() {
                 let (b, a) = cell(x, "apri");
                 let cl = self.pn.closed.contains(&id);
-                icons::draw(&p, b.shrink2(vec2(3., 5.)), if cl { icons::RIGHT } else { icons::DOWN }, Color32::from_gray(190));
+                icons::draw(&p, b.shrink2(vec2(3., 8.)), if cl { icons::RIGHT } else { icons::DOWN }, Color32::from_gray(190));
                 if a.clicked() { if cl { self.pn.closed.remove(&id); } else { self.pn.closed.insert(id); } }
-            } else {
-                let b = egui::Rect::from_min_size(pos2(x + 3., r.min.y + 5.), vec2(14., 14.));
-                match n.style.iter().rev().find(|s| s.visible) {
-                    Some(s) => { p.rect(b, 2., c32(&self.t().doc.sign(s.paint())), Line::new(1_f32, Color32::from_gray(35)), StrokeKind::Middle); }
-                    None => { p.rect_stroke(b, 2., Line::new(1_f32, Color32::from_gray(120)), StrokeKind::Middle); }
-                }
             }
+            // l'oggetto, o il livello, da solo
+            let b = egui::Rect::from_min_size(pos2(x + 20., r.center().y - crate::thumbs::H / 2.), vec2(crate::thumbs::W, crate::thumbs::H));
+            let uid = self.cur;
+            let im = self.pn.thumbs.get(&self.tabs[uid], n, ppp);
+            p.rect_filled(b, 2., if im.is_some_and(|i| i.1) { Color32::from_gray(95) } else { Color32::WHITE });
+            if let Some((t, _)) = im { p.image(t, b, egui::Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), if n.visible { Color32::WHITE } else { Color32::from_white_alpha(110) }); }
+            p.rect_stroke(b, 2., Line::new(1_f32, Color32::from_gray(35)), StrokeKind::Outside);
+            let x = x + 38.;
             if er.clicked() { self.change(tr("ui.visibility"), |d| d.edit(id, |n| n.visible = !n.visible)); }
             if lr.clicked() { self.change(tr("ui.lock"), |d| d.edit(id, |n| n.locked = !n.locked)); }
             if let Some((_, s)) = self.pn.rename.as_mut().filter(|x| x.0 == id) {
@@ -980,52 +1004,40 @@ impl App {
                 let c = Color32::from_gray(if n.visible { 225 } else { 130 });
                 let g = p.layout(n.name.lines().next().unwrap_or("").chars().take(60).collect(), FontId::proportional(12.), c, f32::INFINITY);
                 p.with_clip_rect(r).galley(pos2(x + 22., r.center().y - g.size().y / 2.), g, c);
-                if resp.double_clicked() { self.pn.rename = Some((id, n.name.clone())) } else if resp.clicked() {
+                if resp.double_clicked() && ui.input(|i| i.modifiers.is_none()) { self.pn.rename = Some((id, n.name.clone())) } else if resp.clicked() {
                     let m = ui.input(|i| i.modifiers);
-                    let layer = n.is_layer();
-                    let par = std::iter::successors(Some(id), |i| self.t().doc.parent(*i)).last();
-                    let t = self.tab();
-                    if let Some(l) = par { t.layer = l }
-                    if !(m.command || m.shift) { t.nsel.clear() }
-                    if layer { t.sel.clear() } else if m.command || m.shift { if t.sel.contains(&id) { t.sel.retain(|i| *i != id) } else { t.sel.push(id) } } else { t.sel = vec![id] }
+                    let now = self.t().picked_rows();
+                    // finché Maiusc resta premuto si riparte da ciò che era scelto quando è stato premuto
+                    let base = self.pn.base.take().filter(|b| b.1 == now).map_or_else(|| now.clone(), |b| b.0);
+                    let v = crate::rows::pick(&self.t().doc, &list, &now, &base, id, m.command, m.shift);
+                    self.tab().pick_rows(id, v);
+                    if m.shift { self.pn.base = Some((base, self.t().picked_rows())) }
                     self.pn.item = None;
                 }
             }
-            if resp.drag_started() { self.pn.drag = Some(id) }
-            if let (Some(d), Some(q)) = (self.pn.drag, ui.input(|i| i.pointer.latest_pos())) {
-                if d != id && r.contains(q) {
-                    let f = (q.y - r.min.y) / h;
-                    let into = n.children().is_some() && (0.25..0.75).contains(&f) || n.is_layer();
-                    let k = if into { 1 } else if f < 0.5 { 0 } else { 2 };
+            if resp.drag_started() { self.pn.drag = self.t().dragged_rows(id) }
+            if let (false, Some(q)) = (self.pn.drag.is_empty(), ui.input(|i| i.pointer.latest_pos())) {
+                if let (true, Some((to, k))) = (r.contains(q), crate::rows::target(&self.t().doc, &self.pn.drag, id, (q.y - r.min.y) / h)) {
                     let l = Line::new(2_f32, Color32::WHITE);
                     match k { 1 => p.rect_stroke(r.shrink(1.), 2., l, StrokeKind::Middle), 0 => p.line_segment([r.left_top(), r.right_top()], l), _ => p.line_segment([r.left_bottom(), r.right_bottom()], l) };
-                    drop_at = Some((id, k));
+                    drop_at = Some((to, k));
                 }
             }
         });
-        if released {
-            if let (Some(d), Some((to, k))) = (self.pn.drag, drop_at) { self.move_node(d, to, k) }
-            self.pn.drag = None;
+        let uid = self.cur;
+        self.pn.thumbs.work(ui.ctx(), &self.tabs[uid].doc);
+        // quante righe si stanno portando
+        if let (n @ 2.., Some(q)) = (self.pn.drag.len(), ui.input(|i| i.pointer.latest_pos())) {
+            let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with("quante")));
+            let g = p.layout_no_wrap(n.to_string(), FontId::proportional(12.), Color32::WHITE);
+            let b = egui::Rect::from_min_size(q + vec2(12., 10.), g.size() + vec2(12., 4.));
+            p.rect_filled(b, 8., Color32::from_rgb(44, 82, 130));
+            p.galley(b.min + vec2(6., 2.), g, Color32::WHITE);
         }
-    }
-    fn move_node(&mut self, id: Id, to: Id, how: u8) {
-        let d = &self.t().doc;
-        let layer = d.node(id).is_some_and(|n| n.is_layer());
-        // non dentro sé stesso; i livelli si ordinano solo fra loro
-        if std::iter::successors(Some(to), |i| d.parent(*i)).any(|i| i == id) { return }
-        if layer && !d.layers.iter().any(|l| l.id == to) { return }
-        self.change(tr("ui.reorder"), |d| {
-            let w = d.world(id);
-            let Some(n) = d.remove(id) else { return };
-            if layer { d.siblings(to, |v, i| v.insert(i + 1, n)); return }
-            let mut n = (*n).clone();
-            let pw = if how == 1 { d.world(to) } else { d.parent_world(to) };
-            n.xf = pw.inverse() * w;
-            if how == 1 { d.edit(to, |g| if let Some(c) = g.children_mut() { c.push(n.into()) }); } else {
-                // l'elenco mostra in alto ciò che sta davanti
-                d.siblings(to, |v, i| v.insert(if how == 0 { i + 1 } else { i }, n.into()));
-            }
-        });
+        if released {
+            let ids = std::mem::take(&mut self.pn.drag);
+            if let (false, Some((to, k))) = (ids.is_empty(), drop_at) { self.move_rows(ids, to, k) }
+        }
     }
     // ---------- Versioni ----------
     /// Tutte le modifiche dall'apertura del documento: un clic riporta il disegno a quel momento.

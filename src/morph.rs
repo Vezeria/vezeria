@@ -223,12 +223,12 @@ fn sample(p: &Paint, q: Point, size: f64) -> Color {
         Paint::Pattern { .. } => p.main_color(),
         Paint::Solid(c) => c.clone(),
         Paint::Freeform(v) => mix(&mut v.iter().map(|(p, c)| { let d = (*p - q).hypot2() / (size * size).max(1e-12); (1. / (d * d + 1e-7), c) })),
-        Paint::Grad { kind, stops, p0, p1, ratio, spread } => {
+        Paint::Grad { kind, stops, p0, p1, ratio, spread, focus } => {
             let d = *p1 - *p0;
             let (l, v) = (d.hypot2().max(1e-12), q - *p0);
             let t = match kind {
                 GradKind::Linear => v.dot(d) / l,
-                GradKind::Radial => (v.dot(d) / l).hypot(d.cross(v) / l / ratio.max(1e-6)),
+                GradKind::Radial => radial_at(Vec2::new(v.dot(d) / l, d.cross(v) / l / ratio.max(1e-6)), inside(*focus)),
                 GradKind::Conic => (d.cross(v).atan2(d.dot(v)) / std::f64::consts::TAU).rem_euclid(1.),
             };
             let t = match spread { Spread::Pad => t.clamp(0., 1.), Spread::Repeat => t.rem_euclid(1.), Spread::Reflect => 1. - (t.rem_euclid(2.) - 1.).abs() };
@@ -324,16 +324,16 @@ fn lerp_curve(a: &DiffCurve, b: &DiffCurve, t: f64) -> DiffCurve {
     DiffCurve { path: bez_to_subs(&p).into_iter().next().unwrap_or(a.path.clone()), left: a.left.lerp(&b.left, t as f32), right: a.right.lerp(&b.right, t as f32) }
 }
 /// Un lineare è un radiale di larghezza infinita, col centro spostato fuori dalla forma. Restituisce anche 1/ratio.
-fn as_radial(p: &Paint, r: Rect) -> Option<(Vec<Stop>, Point, Point, f64, Spread)> {
-    let Paint::Grad { kind, stops, p0, p1, ratio, spread } = p else { return None };
+fn as_radial(p: &Paint, r: Rect) -> Option<(Vec<Stop>, Point, Point, f64, Spread, Vec2)> {
+    let Paint::Grad { kind, stops, p0, p1, ratio, spread, focus } = p else { return None };
     match kind {
-        GradKind::Radial => Some((stops.clone(), *p0, *p1, 1. / ratio.max(1e-6), *spread)),
+        GradKind::Radial => Some((stops.clone(), *p0, *p1, 1. / ratio.max(1e-6), *spread, *focus)),
         GradKind::Linear => {
             let d = *p1 - *p0;
             let l = d.hypot2().max(1e-12);
             let min = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)].iter().map(|c| (Point::from(*c) - *p0).dot(d) / l).fold(0., f64::min);
             let e = if *spread == Spread::Pad { -min } else { 0. };
-            Some((stops.iter().map(|s| Stop { t: ((s.t as f64 + e) / (1. + e)) as f32, color: s.color.clone() }).collect(), *p0 - d * e, *p1, 0., *spread))
+            Some((stops.iter().map(|s| Stop { t: ((s.t as f64 + e) / (1. + e)) as f32, color: s.color.clone() }).collect(), *p0 - d * e, *p1, 0., *spread, Vec2::ZERO))
         }
         GradKind::Conic => None,
     }
@@ -353,14 +353,14 @@ pub fn paint(a: &Paint, b: &Paint, t: f64, ra: Rect, rb: Rect) -> Paint {
         (Paint::Solid(x), Paint::Solid(y)) => Paint::Solid(x.lerp(y, k)),
         (Paint::Solid(x), _) => paint(&filled(b, x, fit(rb, ra)), b, t, ra, rb),
         (_, Paint::Solid(y)) => paint(a, &filled(a, y, fit(ra, rb)), t, ra, rb),
-        (Paint::Grad { kind: ka, stops: sa, p0: a0, p1: a1, ratio: qa, spread: ea }, Paint::Grad { kind: kb, stops: sb, p0: b0, p1: b1, ratio: qb, spread: eb }) if ka == kb => Paint::Grad {
-            kind: *ka, p0: a0.lerp(*b0, t), p1: a1.lerp(*b1, t), ratio: num(*qa, *qb), spread: if t < 0.5 { *ea } else { *eb },
+        (Paint::Grad { kind: ka, stops: sa, p0: a0, p1: a1, ratio: qa, spread: ea, focus: fa }, Paint::Grad { kind: kb, stops: sb, p0: b0, p1: b1, ratio: qb, spread: eb, focus: fb }) if ka == kb => Paint::Grad {
+            kind: *ka, p0: a0.lerp(*b0, t), p1: a1.lerp(*b1, t), ratio: num(*qa, *qb), spread: if t < 0.5 { *ea } else { *eb }, focus: fa.lerp(*fb, t),
             stops: same_stops(sa, sb).into_iter().map(|(u, x, y)| Stop { t: u, color: x.lerp(&y, k) }).collect(),
         },
         (Paint::Grad { kind: ka, .. }, Paint::Grad { kind: kb, .. }) if *ka != GradKind::Conic && *kb != GradKind::Conic => {
-            let ((sa, a0, a1, qa, ea), (sb, b0, b1, qb, eb)) = (as_radial(a, ra).unwrap(), as_radial(b, rb).unwrap());
+            let ((sa, a0, a1, qa, ea, fa), (sb, b0, b1, qb, eb, fb)) = (as_radial(a, ra).unwrap(), as_radial(b, rb).unwrap());
             Paint::Grad {
-                kind: GradKind::Radial, p0: a0.lerp(b0, t), p1: a1.lerp(b1, t), ratio: 1. / num(qa, qb).max(1e-4), spread: if t < 0.5 { ea } else { eb },
+                kind: GradKind::Radial, p0: a0.lerp(b0, t), p1: a1.lerp(b1, t), ratio: 1. / num(qa, qb).max(1e-4), spread: if t < 0.5 { ea } else { eb }, focus: fa.lerp(fb, t),
                 stops: same_stops(&sa, &sb).into_iter().map(|(u, x, y)| Stop { t: u, color: x.lerp(&y, k) }).collect(),
             }
         }
@@ -462,20 +462,20 @@ mod tests {
         assert!(dots(&v).iter().any(|d| (d.0 - Point::new(50., 50.)).hypot() < 1e-6 && (red(&d.1) - 0.5).abs() < 0.05));
         assert!((dots(&paint(&g, &f, 1., ra, rb))[0].0 - Point::new(380., 80.)).hypot() < 1e-6, "vicini con vicini");
         // fermate: unione delle due serie, stacchi netti compresi
-        let l = |s: &[(f32, f32)]| Paint::Grad { kind: GradKind::Linear, stops: s.iter().map(|s| Stop { t: s.0, color: c(s.1) }).collect(), p0: Point::ZERO, p1: Point::new(100., 0.), ratio: 1., spread: Spread::Pad };
+        let l = |s: &[(f32, f32)]| Paint::Grad { kind: GradKind::Linear, stops: s.iter().map(|s| Stop { t: s.0, color: c(s.1) }).collect(), p0: Point::ZERO, p1: Point::new(100., 0.), ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO };
         let Paint::Grad { stops, .. } = paint(&l(&[(0., 0.), (1., 1.)]), &l(&[(0., 1.), (0.5, 0.), (0.5, 1.), (1., 0.)]), 0., ra, ra) else { panic!() };
         let s: Vec<(f32, f32)> = stops.iter().map(|s| (s.t, red(&s.color))).collect();
         assert_eq!(s, [(0., 0.), (0.5, 0.5), (0.5, 0.5), (1., 1.)]);
         // lineare e radiale: agli estremi i colori sono quelli di partenza, anche prima dell'inizio del gradiente
-        let li = Paint::Grad { kind: GradKind::Linear, stops: vec![Stop { t: 0., color: c(0.) }, Stop { t: 1., color: c(1.) }], p0: Point::new(30., 0.), p1: Point::new(80., 0.), ratio: 1., spread: Spread::Pad };
-        let ra2 = Paint::Grad { kind: GradKind::Radial, stops: vec![Stop { t: 0., color: c(1.) }, Stop { t: 1., color: c(0.) }], p0: Point::new(50., 50.), p1: Point::new(100., 50.), ratio: 1., spread: Spread::Pad };
+        let li = Paint::Grad { kind: GradKind::Linear, stops: vec![Stop { t: 0., color: c(0.) }, Stop { t: 1., color: c(1.) }], p0: Point::new(30., 0.), p1: Point::new(80., 0.), ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO };
+        let ra2 = Paint::Grad { kind: GradKind::Radial, stops: vec![Stop { t: 0., color: c(1.) }, Stop { t: 1., color: c(0.) }], p0: Point::new(50., 50.), p1: Point::new(100., 50.), ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO };
         for q in [Point::new(5., 90.), Point::new(45., 10.), Point::new(70., 55.), Point::new(95., 5.)] {
             for (t, e) in [(0., &li), (1., &ra2)] {
                 assert!((red(&sample(&paint(&li, &ra2, t, ra, ra), q, 100.)) - red(&sample(e, q, 100.))).abs() < 0.01, "{t} {q:?}");
             }
         }
         // ogni coppia di tipi produce qualcosa di sensato
-        let rad = Paint::Grad { kind: GradKind::Radial, stops: vec![Stop { t: 0., color: c(1.) }, Stop { t: 1., color: c(0.) }], p0: Point::new(50., 50.), p1: Point::new(100., 50.), ratio: 1., spread: Spread::Pad };
+        let rad = Paint::Grad { kind: GradKind::Radial, stops: vec![Stop { t: 0., color: c(1.) }, Stop { t: 1., color: c(0.) }], p0: Point::new(50., 50.), p1: Point::new(100., 50.), ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO };
         let dif = Paint::Diffusion(vec![DiffCurve { path: SubPath { nodes: vec![PNode::corner(Point::new(50., 0.)), PNode::corner(Point::new(50., 100.))], closed: false }, left: c(1.), right: c(0.) }]);
         for a in [&f, &g, &rad, &dif, &l(&[(0., 0.), (1., 1.)])] { for b in [&f, &rad, &dif, &Paint::Solid(c(1.))] {
             for t in [0., 0.5, 1.] { assert!(!paint(a, b, t, ra, ra).colors_mut().is_empty()) }
