@@ -267,3 +267,5 @@ Then also check the minimum Rust version given above and in `Cargo.toml`.
 ## License
 
 [MIT](LICENSE). The icon is `assets/icona.svg`, exported to PNG with Vezeria itself.
+
+[![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
