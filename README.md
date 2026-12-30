@@ -27,6 +27,11 @@ Windows and macOS warn that the developer is unknown.
 - **macOS:** extract the zip, open Vezeria, then choose *Open Anyway* in *System Settings > Privacy & Security*.
 - **Linux:** extract the archive and run `./vezeria`.
 
+## Updates
+
+Once a day, at startup, Vezeria asks GitHub for the number of the latest version. If there is a newer one, a notice appears at the top right. On Windows and Linux *Update now* downloads it from GitHub, checks its SHA-256 and replaces the program you are using, in the same folder; it takes effect at the next start. On macOS, or if the folder cannot be written, the notice opens vezeria.com. Nothing is downloaded or installed until you ask, and nothing about you or your drawings is sent; as with any website, GitHub sees your IP address.
+To turn it off, clear *Help > Check at startup*. Without a connection the program works as usual.
+
 ## Build it yourself
 
 1. Install Rust from https://rustup.rs. Version 1.89 or later is required; if you already have Rust, run `rustup update`.
@@ -63,11 +68,11 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Graphics pen:** the brush follows pressure and tilt, and the back of the pen erases. Windows only for now.
 - **Node editing:** select nodes with a rectangle or a lasso, even across several paths. Smooth, corner and G2 continuity, with a curvature comb.
 - **Continue and join:** start the pen on an end point to continue a path; finish on another path to join them.
-- **Locked angles:** hold `Ctrl` while drawing to use only 0, 30, 45, 60, 90° and their multiples. The angle is shown.
+- **Locked angles:** hold `Ctrl` while drawing to move in steps of 15°. The angle is shown.
 - **Boolean operations:** union, difference, intersection, exclusion, divide, trim, plus a shape builder, a knife and a vector eraser.
 - **Corner radius:** on any path, star, pie slice or text, for all corners or only convex or concave ones. Set it to 0 to get the original back.
 - **Path commands:** simplify, smooth, reverse, combine, break apart, convert to path, expand appearance.
-- **Shared-edge networks:** neighboring regions share one edge, so moving it leaves no gaps.
+- **Shared-edge networks:** neighboring regions share one edge, so moving it leaves no gaps. Connect two nodes to split a region, merge nodes into one, delete a node to reconnect its neighbors, and give each region its own color.
 
 ### Color and appearance
 
@@ -110,6 +115,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Charts:** bars, lines and pies linked to spreadsheet cells. Data can be pasted from Excel, and custom styling survives when numbers change.
 - **Procedural graph:** nodes that generate shapes, repeat, scatter, combine, deform and color them.
 - **Geometric constraints:** fixed, coincident, horizontal, vertical, distance, midpoint, parallel, perpendicular, equal length, angle, tangent, radius.
+- **History:** every change since you opened the document, in a list; point at one to see which shape it changed, click it to go back to that moment, or forward again. A pen drawing is one entry that opens to show its points.
 - **Versions:** record versions, create branches, compare and merge them. They are stored inside the SVG.
 
 ### Images and video
@@ -147,7 +153,8 @@ On macOS, use `Cmd` instead of `Ctrl`. The program lists the main shortcuts when
 | `Ctrl++` `Ctrl+-` | Zoom; with several objects selected, union and difference |
 | `Ctrl+0` `Ctrl+1` | Fit to window, actual size |
 | `Ctrl+G` `Ctrl+Shift+G` | Group, ungroup |
-| `Ctrl+J` `Ctrl+K` `Ctrl+Shift+K` | Join ends, combine, break apart |
+| `Ctrl+J` `Ctrl+Shift+J` | Connect two nodes with a segment, merge nodes into one |
+| `Ctrl+K` `Ctrl+Shift+K` | Combine, break apart |
 | `Ctrl+L` `Ctrl+Shift+C` | Simplify, convert to path |
 | `Ctrl+7` `Alt+D` | Clipping mask, linked clone |
 | `Ctrl+Alt+P` `Ctrl+Shift+R` | Resize page, fit page to selection |

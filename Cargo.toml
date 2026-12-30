@@ -1,6 +1,6 @@
 [package]
 name = "vezeria"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Modern SVG editor: CMYK, spot colors, GPU canvas, constraints, procedural nodes, versions"
@@ -39,6 +39,11 @@ re_mp4 = "0.6"
 base64 = "0.22"
 rayon = "1"
 unicode-bidi = "0.3"
+# checks GitHub for a newer version, with the certificates of the operating system
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# checks the fingerprint of a downloaded update
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

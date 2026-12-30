@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# not source code: GitHub's language bar shows only what the program is made of
+THIRD_PARTY_NOTICES.html linguist-generated
+about.hbs linguist-vendored
+docs/** linguist-documentation
