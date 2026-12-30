@@ -351,6 +351,76 @@ pub fn boolean(d: &mut Doc, sel: &[Id], op: Op) -> Result<Id, String> {
     let (first, w) = d.find(ids[0]).map(|(n, p)| (n.clone(), p * n.xf)).unwrap();
     replace(d, &ids, |_| Some(Node { opacity: first.opacity, mode: first.mode, ..Node::new(tr("ui.path"), Kind::Path(bez_to_subs(&b)), world_style(&first, w)) })).ok_or(tr("ui.the_operation_failed").into())
 }
+/// Oggetti visibili e non bloccati disegnati sopra `id`, dal più basso. Dentro un gruppo contano solo quelli del gruppo.
+fn above(d: &Doc, id: Id) -> Vec<Id> {
+    let Some(p) = d.parent(id).and_then(|p| d.node(p)) else { return vec![] };
+    let c = p.children().map_or(&[][..], |v| &v[..]);
+    // l'ultimo di un ritaglio è la maschera, non un oggetto che si vede
+    let c = if matches!(p.kind, Kind::Group { clip: true, .. }) { &c[..c.len().saturating_sub(1)] } else { c };
+    let own = c.iter().position(|n| n.id == id).map_or(&[][..], |i| &c[i + 1..]);
+    let l = d.layers.iter().position(|l| l.id == p.id);
+    let more = l.into_iter().flat_map(|i| &d.layers[i + 1..]).filter(|l| l.visible && !l.locked).flat_map(|l| l.children().map_or(&[][..], |v| &v[..]));
+    // una foto non ha una forma da usare come stampo
+    fn photo(n: &Node) -> bool { matches!(n.kind, Kind::Image(_)) || n.children().is_some_and(|c| c.iter().any(|c| photo(c))) }
+    own.iter().chain(more).filter(|n| n.visible && !n.locked && !photo(n)).map(|n| n.id).collect()
+}
+/// Spessore medio di una sagoma: per una striscia lunga è la sua larghezza.
+fn thickness(p: &geom::Poly) -> f64 {
+    let l: f64 = p.iter().map(|c| (0..c.len()).map(|i| { let (a, b) = (c[i], c[(i + 1) % c.len()]); (a[0] - b[0]).hypot(a[1] - b[1]) }).sum::<f64>()).sum();
+    if l < 1e-12 { 0. } else { 2. * geom::poly_area(p).abs() / l }
+}
+/// In un colpo solo: tutto ciò che sta sopra una figura e la tocca diventa una sagoma, che si unisce alla figura (`Union`) o la buca (`Difference`).
+/// Chi è solo appoggiato non buca, nemmeno se sconfina di un'inezia: la parte in comune deve essere spessa almeno il 2% delle due figure.
+/// È una proporzione, quindi non dipende dalla scala del disegno né dallo zoom.
+/// Per l'unione conta anche ciò che la tocca attraverso altri pezzi. Quello che non tocca resta dov'è.
+pub fn with_above(d: &mut Doc, id: Id, op: Op) -> Result<Id, String> {
+    let n = d.node(id).ok_or_else(|| tr("ui.select_an_object").to_string())?;
+    let open = matches!(&n.kind, Kind::Path(s) if s.iter().all(|s| !s.closed)) && !n.style.iter().any(|s| matches!(s.look, Look::Fill { .. }));
+    if open || n.children().is_some() || matches!(n.kind, Kind::Image(_) | Kind::Net(_)) { return Err(tr("ui.above_needs_shape").into()) }
+    let eo = n.style.iter().any(|s| matches!(s.look, Look::Fill { evenodd: true, .. }));
+    let base = geom::to_poly(&doc_path(d, id).ok_or_else(|| tr("ui.above_needs_shape").to_string())?, eo);
+    if base.is_empty() { return Err(tr("ui.above_needs_shape").into()) }
+    let mut wait: Vec<(Id, Rect)> = above(d, id).into_iter().filter_map(|i| {
+        // l'ingombro non comprende i contorni: si allarga di quanto basta
+        fn wide(n: &Node, k: f64) -> f64 {
+            let k = k * n.xf.determinant().abs().sqrt();
+            n.style.iter().map(|s| if let Look::Stroke(s) = &s.look { s.width * k * 2. } else { 0. }).chain(n.children().into_iter().flatten().map(|c| wide(c, k))).fold(0., f64::max)
+        }
+        let m = wide(d.node(i)?, d.parent_world(i).determinant().abs().sqrt()) + 0.01;
+        Some((i, world_bounds(d, i)?.inflate(m, m)))
+    }).collect();
+    let cache = scene::Cache::default();
+    let cx = scene::Ctx::new(d, 4., Default::default(), &cache);
+    let ink = |i: Id| d.find(i).map(|(n, p)| cx.silhouette(n, p)).unwrap_or_default();
+    let bb = |p: &geom::Poly| path_bbox(&geom::poly_path(p));
+    let near = |a: Rect, b: Rect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+    let (mut used, mut stamp): (Vec<Id>, geom::Poly) = (vec![], vec![]);
+    // un giro per la foratura; per l'unione si riparte dai pezzi appena presi, finché se ne trovano
+    let mut front = vec![base.clone()];
+    while let Some(f) = front.pop() {
+        let r = bb(&f);
+        let (hot, cold): (Vec<_>, Vec<_>) = wait.into_iter().partition(|w| near(w.1, r));
+        wait = cold;
+        for w in hot {
+            let s = ink(w.0);
+            let both = if s.is_empty() { vec![] } else { geom::boolean(&f, &s, Op::Intersect) };
+            let real = !both.is_empty() && (op == Op::Union || thickness(&both) >= thickness(&f).min(thickness(&s)) * 0.02);
+            let hit = !s.is_empty() && (real
+                // due pezzi accostati, senza sovrapporsi, fanno comunque una figura sola
+                || op == Op::Union && geom::components(&geom::boolean(&f, &s, Op::Union)).len() < geom::components(&f).len() + geom::components(&s).len());
+            if !hit { wait.push(w); continue }
+            used.push(w.0);
+            stamp = geom::boolean(&stamp, &s, Op::Union);
+            if op == Op::Union { front.push(s) }
+        }
+    }
+    if used.is_empty() { return Err(tr("ui.above_nothing").into()) }
+    let r = geom::boolean(&base, &stamp, op);
+    if r.is_empty() { return Err(tr("ui.the_result_is_empty").into()) }
+    set_doc_path(d, id, &geom::refit(&r));
+    used.iter().for_each(|i| drop(d.remove(*i)));
+    Ok(id)
+}
 pub fn to_path(d: &mut Doc, sel: &[Id]) {
     for id in tops(d, sel) {
         let Some(b) = d.node(id).and_then(|n| if matches!(n.kind, Kind::Net(_) | Kind::Image(_)) { None } else { node_path(d, n) }) else { continue };
@@ -1326,6 +1396,105 @@ mod tests {
     fn open_line(d: &mut Doc, p: &[(f64, f64)]) -> Id {
         let l = d.layers[0].id;
         add(d, l, Node::new("l", Kind::Path(vec![SubPath { nodes: p.iter().map(|p| PNode::corner((*p).into())).collect(), closed: false }]), vec![AppItem::stroke(Stroke::new(Color::black(), 1.))]))
+    }
+    #[test]
+    fn everything_above_in_one_go() {
+        let sq = |x: f64, y: f64, s: f64| Node::new("q", Kind::Rect { x, y, w: s, h: s, r: 0. }, vec![AppItem::fill(Paint::Solid(Color::rgb(0., 0., 1.)))]);
+        let area = |d: &Doc, i| geom::poly_area(&geom::to_poly(&doc_path(d, i).unwrap(), false)).abs();
+        let make = || {
+            let mut d = Doc::new(200., 200.);
+            let l = d.layers[0].id;
+            let under = add(&mut d, l, sq(0., 0., 100.));
+            let base = add(&mut d, l, Node::new("b", Kind::Rect { x: 0., y: 0., w: 100., h: 100., r: 0. }, vec![AppItem::fill(Paint::Solid(Color::rgb(1., 0., 0.)))]));
+            let hole = add(&mut d, l, sq(10., 10., 20.));
+            let side = add(&mut d, l, sq(90., 40., 20.));
+            // tocca solo `side`, e poi uno lontano da tutto
+            let chain = add(&mut d, l, sq(105., 45., 10.));
+            let far = add(&mut d, l, sq(150., 150., 10.));
+            (d, under, base, hole, side, chain, far)
+        };
+        let (mut d, under, base, hole, side, chain, far) = make();
+        let red = d.node(base).unwrap().style.clone();
+        assert_eq!(with_above(&mut d, base, Op::Difference), Ok(base));
+        assert!((area(&d, base) - (10000. - 400. - 200.)).abs() < 1.);
+        let there = |d: &Doc, i: Id| d.node(i).is_some();
+        assert!(!there(&d, hole) && !there(&d, side) && there(&d, chain) && there(&d, far) && there(&d, under));
+        assert_eq!(d.node(base).unwrap().style, red);
+        let (mut d, under, base, hole, side, chain, far) = make();
+        with_above(&mut d, base, Op::Union).unwrap();
+        assert!((area(&d, base) - (10000. + 200. + 50.)).abs() < 1., "{}", area(&d, base));
+        assert!(!there(&d, hole) && !there(&d, side) && !there(&d, chain) && there(&d, far) && there(&d, under));
+        // bloccati e nascosti non si toccano; senza niente sopra lo si dice
+        let (mut d, _, base, hole, side, chain, far) = make();
+        for i in [hole, side, chain] { d.edit(i, |n| n.locked = true); }
+        assert_eq!(with_above(&mut d, base, Op::Difference), Err(tr("ui.above_nothing").into()));
+        assert_eq!(with_above(&mut d, far, Op::Union), Err(tr("ui.above_nothing").into()));
+        // un tratto fora per quanto è largo, e un gruppo vale intero; un livello più in alto conta
+        let mut d = Doc::new(200., 200.);
+        let l = d.layers[0].id;
+        let base = add(&mut d, l, sq(0., 0., 100.));
+        let up = Node::group("su", vec![], true);
+        let u = up.id;
+        d.layers.push(up.into());
+        let mut line = Node::new("l", Kind::Path(vec![SubPath { nodes: vec![PNode::corner(Point::new(-10., 50.)), PNode::corner(Point::new(110., 50.))], closed: false }]), vec![AppItem::stroke(Stroke::new(Color::black(), 10.))]);
+        line.name = "tratto".into();
+        let g = add(&mut d, u, Node::group("g", vec![line.into(), sq(10., 10., 20.).into()], false));
+        with_above(&mut d, base, Op::Difference).unwrap();
+        assert!((area(&d, base) - (10000. - 1000. - 400.)).abs() < 1., "{}", area(&d, base));
+        assert!(!there(&d, g));
+    }
+    #[test]
+    fn a_roof_that_barely_overlaps_stays() {
+        let fill = || vec![AppItem::fill(Paint::Solid(Color::rgb(0., 0., 1.)))];
+        // quanto scende il tetto, e la scala di tutto il disegno
+        let run = |dy: f64, k: f64, op: Op| {
+            let mut d = Doc::new(2000., 2000.);
+            let l = d.layers[0].id;
+            let r = |x: f64, y: f64, w: f64, h: f64| Node::new("r", Kind::Rect { x: x * k, y: y * k, w: w * k, h: h * k, r: 0. }, vec![AppItem::fill(Paint::Solid(Color::rgb(1., 0., 0.)))]);
+            let base = add(&mut d, l, r(520., 300., 490., 700.));
+            let win = add(&mut d, l, r(560., 420., 50., 60.));
+            let t = SubPath { nodes: [(520., 300. + dy), (765., 130. + dy), (1010., 300. + dy)].iter().map(|p| PNode::corner(Point::new(p.0 * k, p.1 * k))).collect(), closed: true };
+            let roof = add(&mut d, l, Node::new("tetto", Kind::Path(vec![t]), fill()));
+            with_above(&mut d, base, op).unwrap();
+            assert!(d.node(win).is_none());
+            (d.node(roof).is_some(), geom::poly_area(&geom::to_poly(&doc_path(&d, base).unwrap(), false)).abs() / (k * k))
+        };
+        let plain = 490. * 700. - 3000.;
+        for k in [0.1, 1., 3.] {
+            for dy in [-0.5, 0., 0.01, 0.5, 1.] {
+                let (roof, a) = run(dy, k, Op::Difference);
+                assert!(roof && (a - plain).abs() < 1., "scala {k}, tetto giù di {dy}: resta {roof}, area {a}");
+            }
+            // sovrapposto davvero: buca
+            for dy in [5., 40.] { assert!(!run(dy, k, Op::Difference).0, "scala {k}, {dy}") }
+            for dy in [0., 0.5, 5.] { assert!(!run(dy, k, Op::Union).0, "unione, scala {k}, {dy}") }
+        }
+    }
+    #[test]
+    fn thin_cuts_made_on_purpose_do_punch() {
+        // base 1000x100; ogni caso: gli oggetti sopra e l'area che deve sparire
+        let q = |x: f64, y: f64, w: f64, h: f64| (x, y, w, h);
+        let cases: [(&str, Vec<(f64, f64, f64, f64)>, f64); 6] = [
+            ("filetto tutto dentro", vec![q(100., 50., 800., 1.)], 800.),
+            ("filetto sottilissimo", vec![q(100., 50., 800., 0.1)], 80.),
+            ("filetto da parte a parte", vec![q(-20., 50., 1040., 1.)], 1000.),
+            ("filetto verticale che sporge", vec![q(500., -50., 1., 200.)], 100.),
+            ("quadratino", vec![q(500., 50., 1., 1.)], 1.),
+            ("logo a righe", (0..9).map(|i| q(-5., 10. + i as f64 * 10., 1010., 1.)).collect(), 9000.),
+        ];
+        for k in [0.1, 1., 3.] {
+            for (name, top, gone) in &cases {
+                let mut d = Doc::new(4000., 1000.);
+                let l = d.layers[0].id;
+                let r = |c: &(f64, f64, f64, f64)| Node::new("r", Kind::Rect { x: c.0 * k, y: c.1 * k, w: c.2 * k, h: c.3 * k, r: 0. }, vec![AppItem::fill(Paint::Solid(Color::rgb(1., 0., 0.)))]);
+                let base = add(&mut d, l, r(&q(0., 0., 1000., 100.)));
+                let v: Vec<Id> = top.iter().map(|c| add(&mut d, l, r(c))).collect();
+                with_above(&mut d, base, Op::Difference).unwrap();
+                let a = geom::poly_area(&geom::to_poly(&doc_path(&d, base).unwrap(), false)).abs() / (k * k);
+                assert!(v.iter().all(|i| d.node(*i).is_none()), "{name}, scala {k}: non ha bucato");
+                assert!((100000. - a - gone).abs() < gone * 0.02 + 0.05, "{name}, scala {k}: tolti {} invece di {gone}", 100000. - a);
+            }
+        }
     }
     #[test]
     fn fuses() {

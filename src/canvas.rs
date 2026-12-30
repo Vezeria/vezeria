@@ -108,6 +108,7 @@ pub struct Canvas {
     pen_replay: bool,
     /// figure della voce di Cronologia sotto il mouse
     pub light: Option<Light>,
+    pub flush: crate::flush::FlushState,
     /// grafi che adesso non disegnano niente e dove si trovano: sulla tela ne resta un'icona
     ghosts: ((Id, u64), Vec<(Id, Point)>),
     /// spazi che il Secchiello considera chiusi, in pixel dello schermo
@@ -168,7 +169,7 @@ pub struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Canvas {
-            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), targets: Default::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
+            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, flush: Default::default(), ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), targets: Default::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
             hit: (None, None), blend: None, measure: None, star_n: 5, poly: false, brush: Some(BrushKind::Taper), size: 12., radius: 0.,
             gmode: GMode::Kind(GradKind::Linear), diff: (Color::rgb8(255, 170, 90), Color::rgb8(50, 70, 170)), deep: false, board: 0, page_crop: false, dropper: false, loupe: None, color_tol: 2., color_strokes: false, picked: None, pen_in: vec![], pen_now: Default::default(), pen_seen: false, pen_force: true, pen_tilt: true, pen_min: 0.03, flip: None, lock: None, pen_at: None, slot_for: None, slot_auto: false, tall: 0., last_sp: Pos2::ZERO,
         }
@@ -932,6 +933,10 @@ impl App {
             }
             Tool::Text => { crate::panels::dir_buttons(ui, &mut self.cv.text_dir); }
             Tool::Decorate => self.deco_options(ui),
+            Tool::Flush => {
+                ui.label(tr("ui.flush_distance")).on_hover_text(tr("ui.flush_distance_hint"));
+                ui.add(egui::DragValue::new(&mut self.cv.flush.tol).range(0.01..=100.).speed(0.05).suffix(" px").max_decimals(2));
+            }
             Tool::SameColor => {
                 if let Some(c) = &self.cv.picked {
                     let (r, _) = ui.allocate_exact_size(vec2(18., 18.), egui::Sense::hover());
@@ -1113,7 +1118,8 @@ impl App {
         let Some(sp) = pos else { return };
         self.cv.last_sp = sp;
         let q = v.d(sp);
-        if let (true, false, None, Some(a)) = (self.tool == Tool::Pen && m.command, down, &self.cv.drag, self.cv.pen.last().map(|n| n.p)) { self.lock(a, q); }
+        if let (true, false, None, Some(a)) = (self.tool == Tool::Pen && step(m).is_some(), down, &self.cv.drag, self.cv.pen.last().map(|n| n.p)) { self.lock(a, q, m); }
+        if self.tool == Tool::Flush { let id = ops::hit(&self.t().doc, q, 5. / v.z, true); self.flush_over(id) }
         self.pen_samples(&pen, press, v, ctx.pixels_per_point() as f64);
         let typing = ctx.wants_keyboard_input();
         if !typing {
@@ -1349,7 +1355,7 @@ impl App {
                         return;
                     }
                 }
-                let q = match self.cv.pen.last().map(|n| n.p) { Some(a) if m.command => self.lock(a, q), _ => self.snap_p(q, v, m.command) };
+                let q = match self.cv.pen.last().map(|n| n.p) { Some(a) if step(m).is_some() => self.lock(a, q, m), _ => self.snap_p(q, v, m.command) };
                 if self.cv.pen.len() > 1 && v.s(self.cv.pen[0].p).distance(sp) < 9. { return self.finish_pen(true) }
                 // arrivare sull'estremità di un altro tracciato li unisce
                 if let Some((id, i, mut n)) = near.and_then(|(id, k)| self.nodes_to(id, k).map(|(i, n)| (id, i, n))).filter(|o| self.cv.cont.is_none_or(|c| (c.0, c.1) != (o.0, o.1))) {
@@ -1411,6 +1417,7 @@ impl App {
                     _ => self.cv.blend = None,
                 }
             }
+            Tool::Flush => if let Some(id) = ops::hit(&self.t().doc, q, 5. / v.z, true) { self.flush_click(id) },
             Tool::Decorate => { let deep = self.cv.deep || m.command; self.deco_click(q, 5. / v.z, deep, true) }
             Tool::Weave => self.weave_at(q),
             Tool::Persp => {
@@ -1859,22 +1866,24 @@ impl App {
             }
             Drag::Rotate { c, a0 } => {
                 let mut a = (q - c).angle() - a0;
-                if m.shift { let k = std::f64::consts::PI / 12.; a = (a / k).round() * k }
+                // l'angolo di partenza dell'oggetto conta: 0° è l'oggetto dritto, non com'era prima di ruotarlo
+                let was = match (&sel[..], &self.cv.base) { ([id], Some(b)) => b.node(*id).map_or(0., |n| { let k = b.world(*id).as_coeffs(); k[1].atan2(k[0]) + if let Kind::Star { rot, .. } = n.kind { rot } else { 0. } }), _ => 0. };
+                if step(m).is_some() { let k = std::f64::consts::PI / 12.; a = ((was + a) / k).round() * k - was }
+                self.say(format!("{}: {:.1}°", tr("ui.rotate"), ((was + a).to_degrees() + 180.).rem_euclid(360.) - 180. + 0.));
                 self.live(|d| ops::transform(d, &sel, Affine::rotate_about(a, c)));
             }
             Drag::Shape(a) => {
                 let mut q = self.snap_p(q, v, off);
                 if self.tool == Tool::Star {
-                    // Maiusc: dritta. Ctrl: solo le inclinazioni comuni
-                    if m.shift { q = a - Vec2::new(0., (q - a).hypot()) } else if off { q = self.lock(a, q) }
+                    // Maiusc: dritta. Ctrl: a passi. In entrambi i casi 0° è la punta in alto
+                    if m.shift { q = a - Vec2::new(0., (q - a).hypot()); self.cv.lock = Some((a, q)) } else if off { q = self.lock(a, q, m) }
                 }
                 if m.shift && self.tool != Tool::Star { let d = q - a; let s = d.x.abs().max(d.y.abs()); q = a + Vec2::new(s * d.x.signum(), s * d.y.signum()) }
                 self.cv.pts = vec![if m.alt { a - (q - a) } else { a }, q];
             }
             Drag::Free => self.free_point(q, self.cv.pen_now, 1.5 / v.z),
             Drag::Seg(a) => {
-                let mut q = self.snap_p(q, v, off);
-                if off { q = self.lock(a, q) } else if m.shift { let d = q - a; let k = std::f64::consts::FRAC_PI_4; q = a + Vec2::from_angle((d.angle() / k).round() * k) * d.hypot() }
+                let q = if step(m).is_some() { self.lock(a, q, m) } else { self.snap_p(q, v, off) };
                 self.cv.pts = vec![a, q];
                 if self.tool == Tool::Measure { self.cv.measure = Some((a, q)) }
             }
@@ -1911,7 +1920,7 @@ impl App {
             }
             Drag::Hnd { id, sub, i, out } => {
                 let at = self.t().doc.node(id).and_then(|n| if let Kind::Path(s) = &n.kind { Some(s.get(sub)?.nodes.get(i)?.p) } else { None });
-                let q = match at { Some(p) if off => { let p = self.t().doc.world(id) * p; self.lock(p, q) } _ => q };
+                let q = match at { Some(p) if step(m).is_some() => { let p = self.t().doc.world(id) * p; self.lock(p, q, m) } _ => q };
                 let l = self.local(id, q);
                 self.live(|d| drop(d.edit(id, |n| if let Kind::Path(s) = &mut n.kind {
                     let n = &mut s[sub].nodes[i];
@@ -2029,7 +2038,7 @@ impl App {
                 // il nodo può essere stato spostato dalla calamita o da Ctrl: conta quanto si è mosso il cursore
                 if self.cv.pen_at.is_some_and(|p| p.distance(sp) <= 4.) { return }
                 self.cv.pen_at = None;
-                let q = if off { self.lock(a, q) } else { q };
+                let q = if step(m).is_some() { self.lock(a, q, m) } else { q };
                 // continuando un tracciato il tratto già disegnato non cambia: si regola solo la maniglia d'uscita
                 let old = self.cv.cont.is_some_and(|c| c.2 == self.cv.pen.len());
                 let n = self.cv.pen.last_mut().unwrap();
@@ -2224,8 +2233,8 @@ impl App {
         }
     }
     /// Porta `q` sulla direzione comune più vicina partendo da `a`, e la ricorda per mostrarla.
-    fn lock(&mut self, a: Point, q: Point) -> Point {
-        let q = lock_angle(a, q);
+    fn lock(&mut self, a: Point, q: Point, m: egui::Modifiers) -> Point {
+        let q = lock_angle(a, q, step(m).unwrap_or(15.));
         self.cv.lock = Some((a, q));
         q
     }
@@ -2443,6 +2452,17 @@ impl App {
             label(p, r.left_bottom() + vec2(14., -30.), text);
             if self.cv.preview.is_some() { return }
         }
+        if let (Tool::Flush, Some((id, text, moves)), Some(_)) = (self.tool, self.flush_info(), mouse) {
+            if let Some(b) = ops::doc_path(doc, id).filter(|b| b.elements().len() < 4000) { line(p, v, &b, Line::new(1.5_f32, ACC)) }
+            // il punto com'è e dove andrebbe: a volte la differenza è meno di un pixel, quindi conta il cerchio
+            let c = Color32::from_rgb(255, 120, 0);
+            for m in moves {
+                p.line_segment([v.s(m.from), v.s(m.to)], Line::new(1.5_f32, c));
+                p.circle(v.s(m.to), 7., Color32::from_white_alpha(120), Line::new(4_f32, Color32::WHITE));
+                p.circle_stroke(v.s(m.to), 7., Line::new(2_f32, c));
+            }
+            label(p, r.left_bottom() + vec2(14., -30.), text);
+        }
         if self.tool == Tool::Decorate {
             // verde: da decorare; arancione: decori
             for (ids, c) in [(&self.cv.deco.picks.0, Color32::from_rgb(20, 170, 80)), (&self.cv.deco.picks.1, Color32::from_rgb(240, 120, 0))] {
@@ -2612,7 +2632,10 @@ impl App {
             let (x, y) = (v.s(a), v.s(q));
             let d = (y - x).normalized() * 4000.;
             p.line_segment([x - d, x + d], Line::new(1_f32, SNAP.gamma_multiply(0.55)));
-            label(p, y + vec2(14., -26.), format!("{:.0}°", (-(q - a).angle().to_degrees()).rem_euclid(360.).round() % 360.));
+            // per la stella lo zero è la punta in alto, come per gli oggetti ruotati
+            let g = (q - a).angle().to_degrees();
+            let g = if self.tool == Tool::Star { g + 90. } else { -g };
+            label(p, y + vec2(14., -26.), format!("{:.0}°", g.rem_euclid(360.).round() % 360. + 0.));
         }
         let q = &self.cv.pts;
         match (&self.cv.drag, mouse) {
@@ -2855,11 +2878,15 @@ mod pen_tests {
     }
 }
 
-/// Il punto più vicino a `q` su una retta per `a` inclinata di un multiplo di 15°.
-fn lock_angle(a: Point, q: Point) -> Point {
+/// Passo degli angoli disegnando: Ctrl 15°, Maiusc 45°. Lo zero è lo stesso.
+fn step(m: egui::Modifiers) -> Option<f64> {
+    if m.command { Some(15.) } else if m.shift { Some(45.) } else { None }
+}
+/// Il punto più vicino a `q` su una retta per `a` inclinata di un multiplo di `step` gradi.
+fn lock_angle(a: Point, q: Point, step: f64) -> Point {
     let d = q - a;
     if d.hypot() < 1e-12 { return q }
-    let g = (d.angle().to_degrees() / 15.).round() * 15.;
+    let g = (d.angle().to_degrees() / step).round() * step;
     let (s, c) = g.to_radians().sin_cos();
     // seno e coseno esatti: una linea orizzontale deve essere orizzontale davvero
     let u = Vec2::new(if c.abs() < 1e-12 { 0. } else { c }, if s.abs() < 1e-12 { 0. } else { s });
@@ -2869,20 +2896,27 @@ fn lock_angle(a: Point, q: Point) -> Point {
 mod lock_tests {
     use super::*;
     #[test]
+    fn ctrl_and_shift_share_their_zero() {
+        let a = Point::new(10., 20.);
+        for q in [Point::new(110., 23.), Point::new(-90., 18.), Point::new(12., 90.), Point::new(100., 112.)] {
+            assert_eq!(lock_angle(a, q, 15.), lock_angle(a, q, 45.));
+        }
+    }
+    #[test]
     fn steps_of_fifteen_degrees() {
         let a = Point::new(10., 20.);
         let all: Vec<i32> = (0..360).step_by(15).collect();
         for i in 0..3600 {
             let g = i as f64 / 10.;
-            let q = lock_angle(a, a + Vec2::from_angle(g.to_radians()) * 100.);
+            let q = lock_angle(a, a + Vec2::from_angle(g.to_radians()) * 100., 15.);
             let r = (q - a).angle().to_degrees().rem_euclid(360.);
             let k = all.iter().map(|g| *g as f64).min_by(|x, y| { let d = |z: f64| { let d = (z - g).rem_euclid(360.); d.min(360. - d) }; d(*x).total_cmp(&d(*y)) }).unwrap();
             let e = (r - k).rem_euclid(360.);
             assert!(e.min(360. - e) < 1e-6 || (i % 75 == 0), "{g}: {r} invece di {k}");
             assert!((q - a).hypot() > 96.);
         }
-        assert_eq!(lock_angle(a, Point::new(110., 23.)).y, 20.);
-        assert_eq!(lock_angle(a, Point::new(12., -80.)).x, 10.);
-        assert_eq!(lock_angle(a, a), a);
+        assert_eq!(lock_angle(a, Point::new(110., 23.), 15.).y, 20.);
+        assert_eq!(lock_angle(a, Point::new(12., -80.), 15.).x, 10.);
+        assert_eq!(lock_angle(a, a, 15.), a);
     }
 }

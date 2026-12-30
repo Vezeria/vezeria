@@ -70,6 +70,10 @@ static RELATE: &[Item] = &[
     i("ui.join_ends", "Ctrl+J", Many, joined),
     i("ui.shared_edge_network", "", Many, |d, s| ops::network(d, &ops::shapes(d, s)).map(|i| vec![i])),
 ];
+static ABOVE: &[Item] = &[
+    i("ui.union_above", "", One, |d, s| ops::with_above(d, ops::shapes(d, s)[0], Op::Union).map(|i| vec![i])),
+    i("ui.punch_above", "", One, |d, s| ops::with_above(d, ops::shapes(d, s)[0], Op::Difference).map(|i| vec![i])),
+];
 static SINGLE: &[Item] = &[
     i("ui.convert_to_path", "Ctrl+Shift+C", Any, |d, s| { let v = ops::to_paths(d, s); if v.is_empty() { Err(tr("ui.nothing_to_convert").into()) } else { Ok(v) } }),
     i("ui.expand_appearance_strokes_and_effects", "", Any, |d, s| Ok(ops::expand(d, s))),
@@ -124,7 +128,7 @@ impl App {
             let (l, r) = (to_screen(Point::new(b.x0, b.y0)).x - 24., to_screen(Point::new(b.x1, b.y0)).x + 34.);
             if r + WIDTH + 24. < scr.right() { at.x = r.max(scr.left()) } else if l - WIDTH - 24. > scr.left() { at.x = l - WIDTH - 24. }
         }
-        let need = if empty { 180. } else if n > 1 { 826. } else { 420. };
+        let need = if empty { 180. } else if n > 1 { 826. } else { 490. };
         at.y = at.y.min(scr.bottom() - need).max(scr.top() + 6.);
         self.cv.menu = Some(Menu { at, many: n > 1, empty, hover: None, shown: None, result: vec![], quiet: None, rev, fresh: true });
     }
@@ -182,7 +186,7 @@ impl App {
                 let lists: &[(&str, &'static [Item])] = if many {
                     &[("ui.shapes", SHAPES), ("ui.together", RELATE), ("ui.arrange", GROUPS), ("", ORDER), ("", TURN), ("", EDIT)]
                 } else {
-                    &[("", SINGLE), ("ui.arrange", GROUPS), ("", ORDER), ("", TURN), ("", EDIT)]
+                    &[("ui.shapes", ABOVE), ("", SINGLE), ("ui.arrange", GROUPS), ("", ORDER), ("", TURN), ("", EDIT)]
                 };
                 for (k, (title, l)) in lists.iter().enumerate() {
                     if k > 0 { ui.separator(); }

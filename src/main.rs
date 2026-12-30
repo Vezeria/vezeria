@@ -2,7 +2,7 @@
 #![allow(dead_code, deprecated, dropping_copy_types, clippy::all)]
 mod app; mod canvas; mod color; mod constraints; mod decorate; mod demo; mod dialogs; mod export; mod geom; mod gpu; mod i18n; mod icons; mod install; mod menu; mod model; mod morph; mod net;
 mod nodes; mod ops; mod page; mod panels; mod pdf; mod raster; mod scene; mod sheet; mod svg_fx;
-mod svg_in; mod svg_out; #[cfg(test)] mod svg_test; mod text; mod update; mod vcs; #[cfg(test)] mod wild_test; mod video; mod chart; mod pattern; mod pen; mod richtext;
+mod svg_in; mod svg_out; #[cfg(test)] mod svg_test; mod text; mod update; mod vcs; #[cfg(test)] mod wild_test; mod video; mod flush; mod chart; mod pattern; mod pen; mod richtext;
 use crate::i18n::{tr, trf};
 
 fn export(out: &str, input: &str) -> Result<(), String> {

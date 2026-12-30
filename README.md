@@ -68,8 +68,8 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Graphics pen:** the brush follows pressure and tilt, and the back of the pen erases. Windows only for now.
 - **Node editing:** select nodes with a rectangle or a lasso, even across several paths. Smooth, corner and G2 continuity, with a curvature comb.
 - **Continue and join:** start the pen on an end point to continue a path; finish on another path to join them.
-- **Locked angles:** hold `Ctrl` while drawing to move in steps of 15°. The angle is shown.
-- **Boolean operations:** union, difference, intersection, exclusion, divide, trim, plus a shape builder, a knife and a vector eraser.
+- **Locked angles:** hold `Ctrl` while drawing to move in steps of 15°, or `Shift` for 45°. The angle is shown.
+- **Boolean operations:** union, difference, intersection, exclusion, divide, trim, plus a shape builder, a knife and a vector eraser. Right-click a shape to unite it with everything on top of it, or to punch it with all of it, in one click.
 - **Corner radius:** on any path, star, pie slice or text, for all corners or only convex or concave ones. Set it to 0 to get the original back.
 - **Path commands:** simplify, smooth, reverse, combine, break apart, convert to path, expand appearance.
 - **Shared-edge networks:** neighboring regions share one edge, so moving it leaves no gaps. Connect two nodes to split a region, merge nodes into one, delete a node to reconnect its neighbors, and give each region its own color.
@@ -106,6 +106,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Along a line:** spaces objects evenly along a path, and can turn each one to follow it.
 - **Decorate:** fills shapes with copies of other objects, with adjustable density and random color and rotation.
 - **Snapping:** points, edges, bounds, guides and grid, each one optional.
+- **Make flush:** click a shape and its points that almost touch the edges of other shapes land exactly on them. Circles show which points will move before you click.
 - **Structure:** layers, groups, clipping masks, non-destructive crop, linked clones, auto layout in rows or columns.
 - **Pages:** multiple artboards; resize, change resolution, crop, fit to selection or drawing, remove objects outside the page.
 
@@ -145,6 +146,7 @@ On macOS, use `Cmd` instead of `Ctrl`. The program lists the main shortcuts when
 | `M` `E` `S` `T` | Rectangle, ellipse, star, text |
 | `F` `W` `C` `J` `K` | Bucket, stroke width, crop, shape builder, knife |
 | `O` `X` `I` `Y` `U` | Blend, weave, eyedropper, select by color, measure |
+| `R` | Make flush |
 | `Q` `%` | Rectangle or lasso, snapping on or off |
 
 | Commands | |
@@ -192,7 +194,7 @@ with less than 1% of pixels differing. On resvg's own test suite, which is much 
 - **Vertical text:** no tate-chu-yoko (horizontal digits inside a column) and no furigana.
 - **.ai files** are PDFs. They should open in Illustrator, but this has not been tested. Effects and complex layers arrive expanded. There is no EPS.
 - **CMYK:** without an ICC profile, the conversion from RGB is approximate.
-- **Bucket:** it creates a new shape, so the color does not follow if you later move the lines around it.
+- **Bucket:** outside shared-edge networks it creates a new shape, so the color does not follow if you later move the lines around it.
 - **Missing:** extensions, symbols, connectors, and versions for iPad and Android.
 
 ## Translations
