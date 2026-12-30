@@ -96,6 +96,34 @@ pub fn diff(a: &Doc, b: &Doc) -> Vec<(Id, String, Change)> {
     o.extend(a.walk().iter().filter(|(n, _)| !y.contains_key(&n.id)).map(|(n, _)| (n.id, n.name.clone(), Change::Removed)));
     o
 }
+/// Oggetti toccati passando da `a` a `b`, compresi quelli che hanno solo cambiato posto nella pila.
+/// Di un gruppo aggiunto o tolto conta il gruppo, non anche il suo contenuto.
+pub fn touched(a: &Doc, b: &Doc) -> Vec<Id> {
+    let ids: Vec<Id> = diff(a, b).into_iter().map(|c| c.0).filter(|i| b.node(*i).or_else(|| a.node(*i)).is_some_and(|n| !n.is_layer())).collect();
+    if ids.is_empty() { return moved(a, b) }
+    let set: std::collections::HashSet<Id> = ids.iter().copied().collect();
+    let mut inner = std::collections::HashSet::new();
+    for d in [a, b] {
+        for (n, _) in d.walk().iter().filter(|n| set.contains(&n.0.id)) {
+            inner.extend(n.children().into_iter().flatten().map(|c| c.id));
+        }
+    }
+    ids.into_iter().filter(|i| !inner.contains(i)).collect()
+}
+fn moved(a: &Doc, b: &Doc) -> Vec<Id> {
+    let old: HashMap<Id, Vec<Id>> = a.walk().iter().filter_map(|(n, _)| Some((n.id, n.children()?.iter().map(|c| c.id).collect()))).collect();
+    let mut o = vec![];
+    for (n, _) in b.walk() {
+        let (Some(x), Some(y)) = (old.get(&n.id), n.children()) else { continue };
+        let y: Vec<Id> = y.iter().map(|c| c.id).collect();
+        if *x == y || x.len() != y.len() { continue }
+        let i = (0..y.len()).find(|i| x[*i] != y[*i]).unwrap_or(0);
+        let j = (0..y.len()).rfind(|j| x[*j] != y[*j]).unwrap_or(i);
+        // uno solo che scavalca gli altri: si indica quello; altrimenti tutto il tratto cambiato
+        if x[i + 1..=j] == y[i..j] { o.push(x[i]) } else if x[i..j] == y[i + 1..=j] { o.push(x[j]) } else { o.extend(&y[i..=j]) }
+    }
+    o
+}
 fn keyed(v: &[Value]) -> bool {
     !v.is_empty() && v.iter().all(|x| x.get("id").is_some_and(|i| i.is_u64()))
 }
@@ -199,6 +227,28 @@ mod tests {
         let (i, j) = (a.id, b.id);
         d.edit(d.layers[0].id, |n| n.children_mut().unwrap().extend([a.into(), b.into()]));
         (d, i, j)
+    }
+    #[test]
+    fn touched_objects() {
+        let (x, a, b) = doc();
+        let l = x.layers[0].id;
+        let mut y = x.clone();
+        y.edit(b, |n| n.opacity = 0.5);
+        assert_eq!(touched(&x, &y), [b]);
+        let mut y = x.clone();
+        y.edit(l, |n| drop(n.children_mut().unwrap().remove(0)));
+        assert_eq!((touched(&x, &y), touched(&y, &x)), (vec![a], vec![a]));
+        // gruppo nuovo con due oggetti dentro: si indica il gruppo
+        let mut y = x.clone();
+        let g = Node::group("g", vec![Node::new("c", Kind::Clone(a), vec![]).into()], false);
+        let id = g.id;
+        y.edit(l, |n| n.children_mut().unwrap().push(g.into()));
+        assert_eq!(touched(&x, &y), [id]);
+        // tre in pila: il primo va in cima
+        let mut z = y.clone();
+        z.edit(l, |n| n.children_mut().unwrap().rotate_left(1));
+        assert_eq!((touched(&y, &z), touched(&z, &y)), (vec![a], vec![a]));
+        assert!(touched(&x, &x).is_empty());
     }
     #[test]
     fn merge_two_people() {

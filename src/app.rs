@@ -1,4 +1,5 @@
 //! Finestra principale: schede, menu, file, scorciatoie e thread di calcolo.
+use crate::update::Answer;
 use crate::dialogs::{self, modal, NewDoc};
 use crate::i18n::{tr, trf};
 use crate::color::{self, Proof};
@@ -19,8 +20,10 @@ pub struct Tab {
     pub uid: u64,
     pub doc: Doc,
     pub repo: Repo,
-    pub undo: Vec<(String, Doc)>,
-    pub redo: Vec<(String, Doc)>,
+    pub undo: Vec<Past>,
+    pub redo: Vec<Past>,
+    /// i passaggi più vecchi sono stati scartati
+    pub cut: bool,
     pub path: Option<PathBuf>,
     pub dirty: bool,
     pub zoom: f64,
@@ -32,17 +35,26 @@ pub struct Tab {
     pub scene: Arc<Scene>,
     pub rev: u64,
     sent: (u64, i32),
-    last: (String, Option<Instant>),
+    pub last: (String, Option<Instant>),
     pub diff: Option<(String, Doc, Vec<(Id, String, Change)>)>,
     /// questa scheda modifica un motivo di un altro documento
     pub pat: Option<(u64, Id)>,
     pub pat_rev: u64,
 }
+/// Nome della modifica, documento dall'altra parte del passo e, per la Penna, i suoi clic.
+pub type Past = (String, Doc, Option<Arc<crate::canvas::PenLog>>);
+/// Momento della Cronologia: quante voci sono complete e quanti punti del tracciato che segue.
+pub type At = (usize, usize);
+pub struct Entry {
+    pub label: String,
+    /// tracciato a Penna: chi è e quanti punti ha
+    pub pen: Option<(Id, usize)>,
+}
 impl Tab {
     fn new(doc: Doc, repo: Repo, path: Option<PathBuf>) -> Tab {
         let layer = doc.layers.last().map(|l| l.id).unwrap_or(0);
         Tab {
-            uid: new_id(), doc, repo, undo: vec![], redo: vec![], path, dirty: false, zoom: 1., pan: Vec2::ZERO, fit: true, sel: vec![], nsel: vec![],
+            uid: new_id(), doc, repo, undo: vec![], redo: vec![], cut: false, path, dirty: false, zoom: 1., pan: Vec2::ZERO, fit: true, sel: vec![], nsel: vec![],
             layer, scene: Default::default(), rev: 1, sent: (0, 0), last: Default::default(), diff: None, pat: None, pat_rev: 0,
         }
     }
@@ -52,13 +64,24 @@ impl Tab {
         if self.dirty { format!("{n} *") } else { n }
     }
     pub fn push_undo(&mut self, label: &str, before: Doc) {
-        self.undo.push((label.into(), before));
+        self.undo.push((label.into(), before, None));
         if self.undo.len() > 200 {
             self.undo.remove(0);
+            self.cut = true;
         }
         self.redo.clear();
         self.dirty = true;
         self.rev += 1;
+    }
+    /// Un passaggio indietro o avanti; restituisce il nome della modifica.
+    fn step(&mut self, redo: bool) -> Option<String> {
+        let (a, b) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
+        let (l, d, pen) = a.pop()?;
+        b.push((l.clone(), std::mem::replace(&mut self.doc, d), pen));
+        self.rev += 1;
+        self.dirty = true;
+        self.last = Default::default();
+        Some(l)
     }
 }
 /// quale tinta modifica il pannello Colore
@@ -101,6 +124,7 @@ pub struct App {
     pub comb: bool,
     pub scale_strokes: bool,
     pub status: (String, Option<Instant>),
+    updates: crate::update::Updates,
     pub dialog: Option<Dialog>,
     pub gpu: Arc<Mutex<Option<gpu::Gpu>>>,
     pub build_ms: f32,
@@ -116,6 +140,8 @@ pub struct App {
     pub thumbs: crate::pattern::Thumbs,
     /// pezzo di grafico scelto
     pub chart_part: Option<(Id, crate::chart::Key)>,
+    /// zona scelta in una rete a bordi condivisi
+    pub face: Option<(Id, usize)>,
     /// mentre lavorano i pannelli: la parte scelta, vista come un oggetto a sé
     proxy: Option<(crate::richtext::Part, Node)>,
     pub export_dlg: Option<crate::export::ExportDlg>,
@@ -207,8 +233,8 @@ impl App {
         let mut a = App {
             tabs: vec![], cur: 0, tool: Tool::Select, fill: Some(Paint::Solid(Color::rgb8(58, 134, 255))), stroke: None, slot: Slot::Fill,
             cv: Default::default(), pn: Default::default(), proof: Proof::Off, outline: false, grid: false, magnet: crate::canvas::Magnet::load(), cycle: false, rulers: true, comb: false,
-            scale_strokes: true, status: Default::default(), dialog, gpu: Arc::new(Mutex::new(gpu)), build_ms: 0., tx, built,
-            clip: None, new_doc: None, page_dlg: None, video: None, strips: vec![], ed: Default::default(), thumbs: Default::default(), chart_part: None, proxy: None, export_dlg: None, closing: None, quit: false, about: false, keys: false, saved_at: Instant::now(), trace: Default::default(), recover,
+            scale_strokes: true, status: Default::default(), updates: crate::update::Updates::start(&cc.egui_ctx), dialog, gpu: Arc::new(Mutex::new(gpu)), build_ms: 0., tx, built,
+            clip: None, new_doc: None, page_dlg: None, video: None, strips: vec![], ed: Default::default(), thumbs: Default::default(), chart_part: None, face: None, proxy: None, export_dlg: None, closing: None, quit: false, about: false, keys: false, saved_at: Instant::now(), trace: Default::default(), recover,
         };
         if demo {
             a.open_tab(Tab::new(crate::demo::doc(), Repo::default(), None));
@@ -245,6 +271,9 @@ impl App {
         if let Some((id, _)) = self.cv.edit_text {
             if self.ed.sel.is_empty() || t.doc.node(id)?.text()?.s.is_empty() { return None }
             return Some(Part::Text(id, self.ed.sel.clone()));
+        }
+        if let (Some((id, k)), Slot::Fill) = (self.face, self.slot) {
+            if t.sel == [id] && matches!(&t.doc.node(id)?.kind, Kind::Net(n) if k < n.faces.len()) { return Some(Part::Face(id, k)) }
         }
         let (id, k) = self.chart_part?;
         (t.sel == [id] && matches!(t.doc.node(id)?.kind, Kind::Chart(_))).then_some(Part::Chart(id, k))
@@ -318,16 +347,105 @@ impl App {
     }
     pub fn undo(&mut self, redo: bool) {
         if !redo && self.deco_undo() { return }
-        let t = self.tab();
-        let (a, b) = if redo { (&mut t.redo, &mut t.undo) } else { (&mut t.undo, &mut t.redo) };
-        if let Some((l, d)) = a.pop() {
-            b.push((l.clone(), std::mem::replace(&mut t.doc, d)));
-            t.rev += 1;
-            t.dirty = true;
-            t.last = Default::default();
+        let rev = self.t().rev;
+        // tutti i punti ci sono già: il passo dopo è il tracciato finito
+        if redo && self.replay() && self.cv.pen_steps(rev).1 == 0 { self.cv.pen_clear() }
+        if self.cv.pen_step(redo, rev) { return }
+        if let Some(l) = self.tab().step(redo) {
             self.clean_sel();
             self.say(trf("ui.done_label", &[format!("{}", if redo { tr("ui.redone") } else { tr("ui.undone") }), l.to_string()]));
         }
+    }
+    /// Il tracciato in corso è uno già finito, riaperto dalla Cronologia e rimasto uguale.
+    fn replay(&self) -> bool {
+        let t = self.t();
+        self.cv.pen_steps(t.rev) != (0, 0) && self.cv.pen_same(t.redo.last().and_then(|r| r.2.as_deref()))
+    }
+    /// Voci della Cronologia, dalla più vecchia, e il punto in cui si trova il disegno.
+    pub fn history(&self) -> (Vec<Entry>, At) {
+        let t = self.t();
+        let (a, b) = self.cv.pen_steps(t.rev);
+        let entry = |u: &Past| Entry { label: u.0.clone(), pen: u.2.as_ref().map(|l| (l.id, l.steps.len() - 1)) };
+        let mut v: Vec<Entry> = t.undo.iter().map(entry).collect();
+        let at = (v.len(), a);
+        // con la Penna in corso le modifiche annullate non si raggiungono: finire il tracciato le sostituisce
+        if a + b > 0 && !self.replay() {
+            let (id, cont) = self.cv.pen_live();
+            v.push(Entry { label: tr(if cont { "ui.continue_path" } else { "ui.pen_path" }).into(), pen: Some((id, a + b)) });
+        } else {
+            v.extend(t.redo.iter().rev().map(entry));
+        }
+        (v, at)
+    }
+    /// Illumina sulla tavola le figure toccate da una voce della Cronologia, o il tracciato fino a un suo punto.
+    pub fn light(&mut self, at: Option<At>) {
+        self.cv.light = at.and_then(|at| {
+            let t = self.t();
+            let key = (t.uid, t.rev, at.0);
+            if at.1 == 0 {
+                if let Some(l) = self.cv.light.take().filter(|l| l.key == key && l.point.is_none()) { return Some(l) }
+            }
+            self.lit(at, key)
+        });
+    }
+    fn lit(&self, (k, j): At, key: (Id, u64, usize)) -> Option<crate::canvas::Light> {
+        let t = self.t();
+        let n = t.undo.len();
+        let live = self.cv.pen_steps(t.rev);
+        let last = |i: usize| t.redo.get((t.redo.len() + n).checked_sub(i + 1)?);
+        // la voce `i` porta dal documento `i` al documento `i + 1`
+        let i = k.checked_sub((j == 0) as usize)?;
+        let own = i == n && live != (0, 0) && !self.replay();
+        if j > 0 || own {
+            let j = if j > 0 { j } else { live.0 + live.1 };
+            let log = if i < n { &t.undo[i].2 } else { last(i).map_or(&None, |r| &r.2) };
+            let nodes = if own { self.cv.pen_nodes(j)? } else { &log.as_ref()?.steps.get(j)?.0 };
+            let shapes = if nodes.len() > 1 { vec![SubPath { nodes: nodes.clone(), closed: false }.bez()] } else { vec![] };
+            return Some(crate::canvas::Light { key: (0, 0, 0), shapes, point: nodes.last().map(|n| n.p) });
+        }
+        let state = |j: usize| match j.cmp(&n) {
+            std::cmp::Ordering::Less => Some(&t.undo[j].1),
+            std::cmp::Ordering::Equal => Some(&t.doc),
+            _ => last(j - 1).map(|r| &r.1),
+        };
+        let (a, b) = (state(i)?, state(k)?);
+        let shapes = crate::vcs::touched(a, b).into_iter().take(500).filter_map(|i| {
+            let d = [&t.doc, b, a].into_iter().find(|d| d.find(i).is_some())?;
+            let p = ops::doc_path(d, i).filter(|p| !p.elements().is_empty() && p.elements().len() < 4000);
+            p.or_else(|| ops::world_bounds(d, i).filter(|r| r.width() + r.height() > 0.).map(|r| kurbo::Shape::to_path(&r, 0.1)))
+        }).collect();
+        Some(crate::canvas::Light { key, shapes, point: None })
+    }
+    /// Porta il disegno a un momento della Cronologia.
+    pub fn go_to(&mut self, (k, j): At) {
+        while self.deco_undo() {}
+        let n = self.t().undo.len();
+        let rev = self.t().rev;
+        let (a, b) = self.cv.pen_steps(rev);
+        let own = a + b > 0 && !self.replay();
+        // punti del tracciato in corso; la sua voce intera vale come l'ultimo punto
+        let to = if k == n && a + b > 0 { Some(j) } else if own && k == n + 1 && j == 0 { Some(a + b) } else { None };
+        if let Some(j) = to {
+            while self.cv.pen_steps(rev).0 != j && self.cv.pen_step(self.cv.pen_steps(rev).0 < j, rev) {}
+        } else {
+            // un tracciato nuovo lasciato a metà diventa una voce, così non si perde
+            if own { self.finish_pen(false) }
+            self.cv.pen_clear();
+            let t = self.tab();
+            while t.undo.len() != k && t.step(t.undo.len() < k).is_some() {}
+            if j > 0 {
+                if let Some(l) = self.t().redo.last().and_then(|r| r.2.clone()) {
+                    self.set_tool(Tool::Pen);
+                    let rev = self.t().rev;
+                    self.cv.pen_load(&l, j, rev);
+                }
+            }
+            self.clean_sel();
+        }
+        let (v, at) = self.history();
+        let l = if at.1 > 0 { v.get(at.0).map(|e| format!("{}, {}", e.label, trf("ui.pen_point_n", &[at.1.to_string()]))) } else { at.0.checked_sub(1).map(|i| v[i].label.clone()) };
+        let l = l.unwrap_or(tr(if self.t().cut { "ui.history_oldest" } else { "ui.history_start" }).into());
+        self.say(format!("{}: {l}", tr("ui.history")));
     }
     pub fn current_style(&self) -> Style {
         let mut s = vec![];
@@ -675,6 +793,9 @@ impl App {
             ui.menu_button(tr("ui.edit"), |ui| {
                 ui.set_min_width(310.);
                 let (u, r) = (self.t().undo.last().map(|u| u.0.clone()), self.t().redo.last().map(|u| u.0.clone()));
+                let (rev, pen) = (self.t().rev, tr("ui.pen_point").into());
+                let u = if self.cv.pen_can(false, rev) { Some(pen) } else { u };
+                let r = if self.cv.pen_can(true, rev) { Some(tr("ui.pen_point").into()) } else { r };
                 if ui.add_enabled_ui(u.is_some(), |ui| it(ui, &trf("ui.undo_action", &[u.unwrap_or_default().to_string()]), "Ctrl+Z")).inner { self.undo(false) }
                 if ui.add_enabled_ui(r.is_some(), |ui| it(ui, &trf("ui.redo_action", &[r.unwrap_or_default().to_string()]), "Ctrl+Shift+Z")).inner { self.undo(true) }
                 ui.separator();
@@ -733,6 +854,7 @@ impl App {
                 if it(ui, tr("ui.convert_to_path"), "Ctrl+Shift+C") { self.convert_to_path() }
                 if it(ui, tr("ui.expand_appearance_strokes_and_effects"), "") { self.act(tr("ui.expand"), |d, s| Some(ops::expand(d, s))) }
                 if it(ui, tr("ui.join_ends"), "Ctrl+J") { self.join() }
+                if it(ui, tr("ui.fuse_nodes"), "Ctrl+Shift+J") { self.fuse() }
                 if it(ui, tr("ui.combine"), "Ctrl+K") { self.act(tr("ui.combine"), |d, s| ops::combine(d, s).map(|i| vec![i])) }
                 if it(ui, tr("ui.break_apart_subpaths"), "Ctrl+Shift+K") { self.split() }
                 ui.separator();
@@ -799,8 +921,46 @@ impl App {
             });
             ui.menu_button(tr("ui.help"), |ui| {
                 if it(ui, tr("ui.keyboard_shortcuts"), "F1") { self.keys = true }
+                ui.separator();
+                if ui.add_enabled(!self.updates.busy, egui::Button::new(tr("ui.update_check"))).clicked() {
+                    self.say(tr("ui.update_checking"));
+                    self.updates.check(ui.ctx(), true);
+                    ui.close_menu();
+                }
+                let mut auto = crate::update::automatic();
+                if ui.checkbox(&mut auto, tr("ui.update_auto")).on_hover_text(tr("ui.update_auto_hint")).changed() { crate::update::set_automatic(auto) }
+                ui.separator();
                 if it(ui, tr("ui.about_vezeria"), "") { self.about = true }
             });
+            use crate::update::Job;
+            let job = self.updates.job.clone();
+            let shown = match &job { Job::Ready(v) => Some(v.clone()), _ => self.updates.newer.clone() };
+            if let Some(v) = shown {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let blue = |s: String| egui::Button::new(egui::RichText::new(s).color(Color32::WHITE)).fill(Color32::from_rgb(29, 98, 200));
+                    match job {
+                        Job::Ready(_) => if ui.add(blue(trf("ui.install_restart", &[v]))).on_hover_text(tr("ui.install_restart_hint")).clicked() {
+                            crate::install::restart_with(Some(self.tabs.iter().filter_map(|t| t.path.clone()).collect()));
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        },
+                        Job::Running => {
+                            ui.label(trf("ui.install_running", &[v, self.updates.percent().to_string()]));
+                            ui.spinner();
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                        }
+                        Job::None => {
+                            if ui.small_button("×").on_hover_text(tr("ui.update_skip")).clicked() { self.updates.skip() }
+                            let site = |ui: &egui::Ui| ui.ctx().open_url(egui::OpenUrl::new_tab(crate::update::site()));
+                            if crate::install::possible() {
+                                egui::menu::menu_custom_button(ui, blue(trf("ui.update_available", &[v])), |ui| {
+                                    if ui.button(tr("ui.install_now")).on_hover_text(tr("ui.install_now_hint")).clicked() { self.updates.install(ui.ctx()); ui.close_menu() }
+                                    if ui.button(tr("ui.install_site")).clicked() { site(ui); ui.close_menu() }
+                                });
+                            } else if ui.add(blue(trf("ui.update_available", &[v]))).on_hover_text(tr("ui.update_open")).clicked() { site(ui) }
+                        }
+                    }
+                });
+            }
         });
     }
     fn open_dialog(&mut self) {
@@ -828,6 +988,11 @@ impl App {
     fn delete(&mut self) {
         if self.tool == Tool::Node && !self.t().nsel.is_empty() {
             return self.delete_nodes();
+        }
+        // zona di rete scelta: perde il colore, la rete resta
+        if let (Tool::Node, Some(crate::richtext::Part::Face(id, k))) = (self.tool, self.part()) {
+            self.raw_change(tr("ui.net_clear_region"), |d| d.edit(id, |n| if let Kind::Net(n) = &mut n.kind { n.faces[k].paint = None }));
+            return;
         }
         self.act(tr("ui.delete"), |d, s| { ops::delete(d, s); Some(vec![]) })
     }
@@ -876,9 +1041,10 @@ impl App {
     }
     fn new_graph(&mut self) {
         let c = self.cv.center;
-        let mut n = Node::new(tr("ui.graph"), Kind::Graph(crate::nodes::Graph::starter()), vec![AppItem::fill(self.fill.clone().unwrap_or(Paint::Solid(Color::black())))]);
+        let mut n = Node::new(tr("ui.graph"), Kind::Graph(crate::nodes::Graph::empty()), vec![AppItem::fill(self.fill.clone().unwrap_or(Paint::Solid(Color::black())))]);
         n.xf = Affine::translate(c.to_vec2());
         self.insert(tr("ui.new_graph"), n);
+        self.pn.graph_home();
         self.pn.bottom = Some(crate::panels::Bottom::Graph);
     }
     /// Nuovo grafico al centro della vista. Usa le celle già scritte nel foglio, altrimenti ne prepara alcune di esempio.
@@ -1004,10 +1170,11 @@ impl App {
         if k(cs, Key::E) { self.open_export() }
         if k(c, Key::D) { self.act(tr("ui.duplicate"), |d, s| Some(ops::duplicate(d, s, Vec2::new(12., 12.)))) }
         if k(Modifiers::ALT, Key::D) { self.clone_sel() }
-        if k(c, Key::A) { self.select_all() }
+        if k(c, Key::A) && !self.graph_all() { self.select_all() }
         if k(cs, Key::G) { self.act(tr("ui.ungroup"), |d, s| Some(ops::ungroup(d, s))) }
         if k(c, Key::G) { self.act(tr("ui.group"), |d, s| ops::group(d, s, false).map(|i| vec![i])) }
         if k(c, Key::Num7) { self.act(tr("ui.clipping_mask"), |d, s| ops::group(d, s, true).map(|i| vec![i])) }
+        if k(cs, Key::J) { self.fuse() }
         if k(c, Key::J) { self.join() }
         if k(cs, Key::K) { self.split() }
         if k(c, Key::K) { self.act(tr("ui.combine"), |d, s| ops::combine(d, s).map(|i| vec![i])) }
@@ -1022,7 +1189,10 @@ impl App {
         if k(c, Key::Num0) { self.tab().fit = true }
         if k(c, Key::Num1) { self.tab().zoom = 1. }
         if k(Modifiers::NONE, Key::F1) { self.keys = true }
-        if k(Modifiers::NONE, Key::Delete) || k(Modifiers::NONE, Key::Backspace) { self.delete() }
+        if k(Modifiers::NONE, Key::Delete) || k(Modifiers::NONE, Key::Backspace) {
+            // con la Penna a metà tracciato si toglie l'ultimo punto, non l'oggetto selezionato
+            if self.cv.pen_can(false, 0) { self.undo(false) } else if !self.graph_delete() { self.delete() }
+        }
         for (q, v) in [(Key::ArrowLeft, (-1., 0.)), (Key::ArrowRight, (1., 0.)), (Key::ArrowUp, (0., -1.)), (Key::ArrowDown, (0., 1.))] {
             for (m, s) in [(Modifiers::SHIFT, 10.), (Modifiers::NONE, 1.)] {
                 if k(m, q) && !self.t().sel.is_empty() {
@@ -1036,6 +1206,9 @@ impl App {
         self.finish_pen(false);
         self.deco_finish();
         self.cv.reset();
+        self.face = None;
+        // il secchiello usa il colore del pannello: con una rete scelta il pannello cambierebbe la rete
+        if t == Tool::Bucket && !self.t().sel.is_empty() && self.t().sel.iter().all(|i| matches!(self.t().doc.node(*i).map(|n| &n.kind), Some(Kind::Net(_)))) { self.tab().sel.clear() }
         if t == Tool::Decorate {
             // premuto di nuovo, ricomincia da capo invece di decorare le decorazioni appena fatte
             if self.tool == t { self.tab().sel.clear() }
@@ -1085,9 +1258,9 @@ impl App {
             });
             if x { r = 3 }
             match r {
-                1 => { self.cur = i; if self.save(false) { self.closing = None; self.close_tab(i) } else if self.dialog.is_none() { self.closing = None; self.quit = false } }
+                1 => { self.cur = i; if self.save(false) { self.closing = None; self.close_tab(i) } else if self.dialog.is_none() { self.closing = None; self.quit = false; crate::install::restart_with(None) } }
                 2 => { self.closing = None; self.tabs[i].dirty = false; self.close_tab(i) }
-                3 => { self.closing = None; self.quit = false }
+                3 => { self.closing = None; self.quit = false; crate::install::restart_with(None) }
                 _ => {}
             }
             if self.quit && self.closing.is_none() {
@@ -1109,7 +1282,7 @@ impl App {
             let x = modal(ctx, "tasti", tr("ui.shortcuts"), 400., |ui| drop(egui::ScrollArea::vertical().max_height(480.).show(ui, |ui| {
                 egui::Grid::new("tasti").striped(true).spacing([24., 6.]).show(ui, |ui| {
                     for t in icons::TOOLS.iter().filter(|t| !t.key.is_empty()) { ui.monospace(t.key); ui.label(tr(t.name)); ui.end_row(); }
-                    for (k, n) in [(tr("key.space"), tr("ui.pan_the_view")), (tr("ui.ctrl_wheel"), tr("ui.zoom")), ("Ctrl++  Ctrl+-", tr("ui.zoom")), ("Ctrl+0", tr("ui.fit_to_window")), ("Ctrl+G", tr("ui.group")), ("Ctrl+7", tr("ui.clipping_mask")), ("Ctrl+J", tr("ui.join_ends")), ("Ctrl+Shift+E", tr("ui.export_as_title")), ("Ctrl+Alt+P", tr("ui.page_resize_title")), ("Ctrl+Shift+R", tr("ui.page_to_selection")), ("Alt+D", tr("ui.linked_clone")), (tr("ui.arrow_keys"), tr("ui.move_by_1_shift_10")), (tr("ui.ctrl_while_dragging"), tr("ui.suspends_snapping")), (tr("ui.ctrl_while_drawing"), tr("ui.locks_angles")), ("D", tr("ui.default_colors")), ("Tab", tr("ui.next_mode")), ("Q", tr("ui.toggle_lasso")), ("%", tr("ui.toggle_snap"))] { ui.monospace(crate::i18n::keys(k)); ui.label(n); ui.end_row(); }
+                    for (k, n) in [(tr("key.space"), tr("ui.pan_the_view")), (tr("ui.ctrl_wheel"), tr("ui.zoom")), ("Ctrl++  Ctrl+-", tr("ui.zoom")), ("Ctrl+0", tr("ui.fit_to_window")), ("Ctrl+G", tr("ui.group")), ("Ctrl+7", tr("ui.clipping_mask")), ("Ctrl+J", tr("ui.join_ends")), ("Ctrl+Shift+J", tr("ui.fuse_nodes")), ("Ctrl+Shift+E", tr("ui.export_as_title")), ("Ctrl+Alt+P", tr("ui.page_resize_title")), ("Ctrl+Shift+R", tr("ui.page_to_selection")), ("Alt+D", tr("ui.linked_clone")), (tr("ui.arrow_keys"), tr("ui.move_by_1_shift_10")), (tr("ui.ctrl_while_dragging"), tr("ui.suspends_snapping")), (tr("ui.ctrl_while_drawing"), tr("ui.locks_angles")), ("D", tr("ui.default_colors")), ("Tab", tr("ui.next_mode")), ("Q", tr("ui.toggle_lasso")), ("%", tr("ui.toggle_snap"))] { ui.monospace(crate::i18n::keys(k)); ui.label(n); ui.end_row(); }
                 });
             })));
             if x { self.keys = false }
@@ -1149,6 +1322,17 @@ impl eframe::App for App {
                 Ok(n) => { self.insert(tr("ui.trace"), n); self.say(tr("ui.tracing_complete")) }
                 Err(e) => self.error(tr("ui.trace"), e),
             }
+        }
+        match self.updates.poll() {
+            Some(Answer::Newer(v)) => self.say(trf("ui.update_available", &[v])),
+            Some(Answer::Latest) => self.say(tr("ui.update_none")),
+            Some(Answer::Failed) => self.say(tr("ui.update_failed")),
+            None => {}
+        }
+        match self.updates.installed() {
+            Some(Ok(v)) => self.say(trf("ui.install_done", &[v])),
+            Some(Err(e)) => self.error(tr("ui.install_failed"), tr(e)),
+            None => {}
         }
         color::set_doc_mode(self.t().doc.cmyk);
         if std::mem::take(&mut self.cycle) { self.next_mode() }
@@ -1222,5 +1406,30 @@ impl eframe::App for App {
 impl App {
     fn quit_ok(&self) -> bool {
         self.tabs.iter().all(|t| !t.dirty)
+    }
+}
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    #[test]
+    fn steps_walk_through_every_state() {
+        let mut t = Tab::new(Doc::new(100., 100.), Repo::default(), None);
+        let name = |t: &Tab| t.doc.layers[0].name.clone();
+        for i in 1..=5 {
+            let before = t.doc.clone();
+            std::sync::Arc::make_mut(&mut t.doc.layers[0]).name = format!("s{i}");
+            t.push_undo(&format!("m{i}"), before);
+        }
+        for i in (1..5).rev() {
+            assert_eq!(t.step(false), Some(format!("m{}", i + 1)));
+            assert_eq!(name(&t), format!("s{i}"));
+        }
+        for i in 2..=5 {
+            assert_eq!(t.step(true), Some(format!("m{i}")));
+            assert_eq!(name(&t), format!("s{i}"));
+        }
+        assert!(t.step(true).is_none() && !t.cut);
+        for _ in 0..200 { let b = t.doc.clone(); t.push_undo("x", b) }
+        assert!(t.cut && t.undo.len() == 200);
     }
 }

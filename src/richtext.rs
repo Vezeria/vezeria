@@ -80,9 +80,11 @@ impl Text {
 pub enum Part {
     Text(Id, Range<usize>),
     Chart(Id, crate::chart::Key),
+    /// una zona di una rete a bordi condivisi
+    Face(Id, usize),
 }
 impl Part {
-    pub fn id(&self) -> Id { match self { Part::Text(i, _) | Part::Chart(i, _) => *i } }
+    pub fn id(&self) -> Id { match self { Part::Text(i, _) | Part::Chart(i, _) | Part::Face(i, _) => *i } }
     /// L'oggetto come se fosse fatto solo della parte scelta: i pannelli leggono e scrivono qui.
     pub fn view(&self, n: &Node) -> Node {
         let mut o = n.clone();
@@ -98,6 +100,7 @@ impl Part {
                 if let Some(s) = f.style { o.style = s }
             }
             Part::Chart(_, k) => if let Kind::Chart(c) = &n.kind { o.style = c.style_of(*k, &n.style) },
+            Part::Face(_, k) => if let Kind::Net(net) = &n.kind { o.style = net.faces.get(*k).and_then(|f| f.paint.clone()).map(AppItem::fill).into_iter().collect() },
         }
         o
     }
@@ -124,6 +127,9 @@ impl Part {
                 });
             }
             Part::Chart(_, k) => if let (Kind::Chart(c), true) = (&mut n.kind, changed) { c.set_style(*k, style) },
+            Part::Face(_, k) => if let (Kind::Net(net), true) = (&mut n.kind, changed) {
+                if let Some(f) = net.faces.get_mut(*k) { f.paint = style.iter().rev().find(|s| matches!(s.look, Look::Fill { .. })).map(|s| s.paint().clone()) }
+            },
         }
     }
 }
@@ -170,6 +176,7 @@ impl App {
         let mut s = t.s.clone();
         let mut done = false;
         let mut set: Option<Fmt> = None;
+        let mut clear: Option<Range<usize>> = None;
         let (kb, ki) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::B), i.consume_key(egui::Modifiers::COMMAND, egui::Key::I)));
         // copia interna: con le lettere viaggiano anche gli stili. Prima del campo, che tagliando svuota la selezione
         let sel = self.ed.sel.clone();
@@ -206,7 +213,11 @@ impl App {
                         let on = f.shift == Some(k);
                         if ui.selectable_label(on, d).on_hover_text(tr(n)).clicked() { (f.shift, f.size) = if on { (None, None) } else { (Some(k), Some(t.size * 0.6)) } }
                     }
-                    if icons::button(ui, icons::TRASH, 20., false, tr("ui.clear_formatting")).clicked() { f = Fmt::default() }
+                    let r = if self.ed.sel.is_empty() { 0..t.s.len() } else { self.ed.sel.clone() };
+                    let some = t.runs_in(r.clone()).iter().any(|r| !r.f.plain()) || !cur.plain();
+                    let tip = tr(if self.ed.sel.is_empty() { "ui.clear_formatting_all" } else { "ui.clear_formatting" });
+                    // senza stili da togliere il pulsante non c'è
+                    if some && icons::button(ui, icons::PLAIN, 18., false, tip).clicked() { clear = Some(r) }
                     if f != cur { set = Some(f) }
                 });
                 let mut layouter = |ui: &egui::Ui, s: &str, w: f32| ui.fonts(|f| f.layout_job(job(&t, &look, s, w)));
@@ -240,7 +251,10 @@ impl App {
                 if let (true, Some(f)) = (t.s.is_empty(), first) { if !f.plain() { t.runs = vec![Run { n: 0, f }] } }
             }));
         }
-        if let Some(f) = set {
+        if let Some(r) = clear {
+            self.ed.next = None;
+            self.raw_change(tr("ui.clear_styles"), |d| d.edit(id, |n| if let Some(t) = n.text_mut() { if r.len() == t.s.len() { t.runs.clear() } else { t.format(r, |f| *f = Fmt::default()) } }));
+        } else if let Some(f) = set {
             if self.ed.sel.is_empty() { self.ed.next = Some((caret, f)) } else {
                 let r = self.ed.sel.clone();
                 let was = t.fmt_at(r.start);

@@ -1,7 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(dead_code, deprecated, dropping_copy_types, clippy::all)]
-mod app; mod canvas; mod color; mod constraints; mod decorate; mod demo; mod dialogs; mod export; mod geom; mod gpu; mod i18n; mod icons; mod menu; mod model; mod morph; mod nodes; mod ops; mod page; mod panels; mod pdf; mod raster; mod scene; mod sheet; mod svg_fx;
-mod svg_in; mod svg_out; #[cfg(test)] mod svg_test; mod text; mod vcs; #[cfg(test)] mod wild_test; mod video; mod chart; mod pattern; mod pen; mod richtext;
+mod app; mod canvas; mod color; mod constraints; mod decorate; mod demo; mod dialogs; mod export; mod geom; mod gpu; mod i18n; mod icons; mod install; mod menu; mod model; mod morph; mod net;
+mod nodes; mod ops; mod page; mod panels; mod pdf; mod raster; mod scene; mod sheet; mod svg_fx;
+mod svg_in; mod svg_out; #[cfg(test)] mod svg_test; mod text; mod update; mod vcs; #[cfg(test)] mod wild_test; mod video; mod chart; mod pattern; mod pen; mod richtext;
 use crate::i18n::{tr, trf};
 
 fn export(out: &str, input: &str) -> Result<(), String> {
@@ -60,13 +61,17 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
+    install::clean();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icona.png")).unwrap_or_default();
     let o = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_icon(icon).with_title("Vezeria").with_app_id("vezeria").with_inner_size([1440., 900.]).with_min_inner_size([900., 600.]),
         ..Default::default()
     };
     match eframe::run_native("Vezeria", o, Box::new(move |cc| Ok(Box::new(app::App::new(cc, files, demo))))) {
-        Ok(()) => Default::default(),
+        Ok(()) => {
+            install::restart();
+            Default::default()
+        }
         Err(e) => {
             eprintln!("{}", trf("ui.cannot_open_the_window_a_graphics_card", &[e.to_string()]));
             std::process::ExitCode::FAILURE

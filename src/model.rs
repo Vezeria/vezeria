@@ -315,6 +315,8 @@ impl Network {
         b
     }
     pub fn move_vert(&mut self, i: usize, d: Vec2) {
+        // un bordo dritto resta dritto finché non se ne tira una maniglia
+        let flat: Vec<usize> = (0..self.edges.len()).filter(|k| { let e = &self.edges[*k]; (e.a == i || e.b == i) && crate::net::is_straight(self, *k) }).collect();
         self.verts[i] += d;
         for e in &mut self.edges {
             if e.a == i {
@@ -323,6 +325,10 @@ impl Network {
             if e.b == i {
                 e.hb += d;
             }
+        }
+        for k in flat {
+            let (a, b) = (self.verts[self.edges[k].a], self.verts[self.edges[k].b]);
+            (self.edges[k].ha, self.edges[k].hb) = (a.lerp(b, 1. / 3.), a.lerp(b, 2. / 3.));
         }
     }
 }

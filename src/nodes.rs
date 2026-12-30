@@ -78,6 +78,11 @@ pub type Geo = Vec<Item>;
 const MAX: usize = 4000;
 
 impl Graph {
+    /// Grafo nuovo: solo l'uscita.
+    pub fn empty() -> Graph {
+        Graph { nodes: vec![GNode::new(GOp::Output, [660., 60.])] }
+    }
+    /// Grafo di esempio, per la dimostrazione e le prove.
     pub fn starter() -> Graph {
         let mut a = GNode::new(GOp::Star, [20., 40.]);
         a.vals = vec![5., 30., 13.];
@@ -91,6 +96,20 @@ impl Graph {
     }
     pub fn get(&self, id: Id) -> Option<&GNode> {
         self.nodes.iter().find(|n| n.id == id)
+    }
+    /// Toglie un nodo. Chi riceveva la sua geometria riceve quella che entrava in lui, così il disegno non si interrompe.
+    pub fn remove(&mut self, id: Id) {
+        let before = self.get(id).and_then(|n| n.geo_in.iter().flatten().next().copied());
+        self.nodes.retain(|n| n.id != id);
+        for n in &mut self.nodes {
+            n.geo_in.iter_mut().filter(|x| **x == Some(id)).for_each(|x| *x = before);
+            n.num_in.iter_mut().filter(|x| **x == Some(id)).for_each(|x| *x = None);
+        }
+    }
+    /// Toglie tutto tranne l'uscita.
+    pub fn clear(&mut self) {
+        self.nodes.retain(|n| n.op == GOp::Output);
+        self.nodes.iter_mut().for_each(|n| n.geo_in.fill(None));
     }
     /// true se collegare `from` all'ingresso di `to` creerebbe un ciclo
     pub fn cycle(&self, from: Id, to: Id) -> bool {
@@ -216,5 +235,23 @@ mod tests {
         assert!(r.iter().all(|i| i.color.is_some()));
         assert!(g.cycle(g.nodes[1].id, g.nodes[0].id));
         assert!(!g.cycle(g.nodes[0].id, g.nodes[2].id));
+    }
+    #[test]
+    fn clearing_leaves_the_output() {
+        let mut g = Graph::starter();
+        g.clear();
+        assert!(matches!(&g.nodes[..], [n] if n.op == GOp::Output && n.geo_in == [None]) && g.eval(&|_| None).is_empty());
+    }
+    #[test]
+    fn removing_a_node_joins_its_neighbours() {
+        let mut g = Graph::starter();
+        let ids: Vec<Id> = g.nodes.iter().map(|n| n.id).collect();
+        g.remove(ids[1]);
+        assert_eq!(g.nodes.len(), 3);
+        assert_eq!(g.get(ids[2]).unwrap().geo_in[0], Some(ids[0]));
+        assert_eq!(g.eval(&|_| None).len(), 1);
+        // tolta anche la stella non resta niente da disegnare, ma il grafo c'è
+        g.remove(ids[0]);
+        assert!(g.get(ids[2]).unwrap().geo_in[0].is_none() && g.eval(&|_| None).is_empty());
     }
 }

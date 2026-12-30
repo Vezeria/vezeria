@@ -175,7 +175,8 @@ impl App {
         if add {
             let (mine, other) = if c.second { (&mut c.picks.1, &c.picks.0) } else { (&mut c.picks.0, &c.picks.1) };
             if other.contains(&id) { let k = if c.second { "ui.deco_is_target" } else { "ui.deco_is_deco" }; return self.say(tr(k)) }
-            if !mine.contains(&id) { mine.push(id) }
+            // un clic su un oggetto già scelto lo toglie
+            if mine.contains(&id) { mine.retain(|i| *i != id) } else { mine.push(id) }
         } else {
             // il tasto destro toglie dall'elenco in cui l'oggetto si trova, qualunque sia il passo
             c.picks.0.retain(|i| *i != id);

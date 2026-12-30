@@ -861,6 +861,54 @@ pub fn join(d: &mut Doc, a: (Id, usize), b: (Id, usize)) -> Result<Id, &'static 
     d.edit(a.0, |n| n.kind = Kind::Path(sa));
     Ok(a.0)
 }
+/// Sostituisce dei nodi con uno solo, nel loro baricentro: due estremità aperte, anche di tracciati diversi, o nodi vicini dello stesso tracciato.
+pub fn fuse(d: &mut Doc, v: &[(Id, usize)]) -> Result<(Id, usize), &'static str> {
+    const E: &str = "ui.fuse_needs";
+    let subs = |d: &Doc, id| match d.node(id).map(|n| &n.kind) { Some(Kind::Path(s)) => Some(s.clone()), _ => None };
+    if v.len() < 2 { return Err(E) }
+    let mut pts = vec![];
+    for (id, k) in v {
+        let s = subs(d, *id).ok_or(E)?;
+        pts.push(d.world(*id) * s.iter().flat_map(|s| &s.nodes).nth(*k).ok_or(E)?.p);
+    }
+    let c = (pts.iter().fold(Vec2::ZERO, |s, p| s + p.to_vec2()) / pts.len() as f64).to_point();
+    let at = |d: &Doc, id: Id| subs(d, id).and_then(|s| {
+        let w = d.world(id);
+        s.iter().flat_map(|s| &s.nodes).enumerate().min_by(|a, b| (w * a.1.p - c).hypot().total_cmp(&(w * b.1.p - c).hypot())).map(|x| x.0)
+    });
+    if let [a, b] = v {
+        let (sa, sb) = (subs(d, a.0).ok_or(E)?, subs(d, b.0).ok_or(E)?);
+        if let (Some(x), Some(y)) = (open_end(&sa, a.1), open_end(&sb, b.1)) {
+            if a.0 == b.0 && x.0 == y.0 && sa[x.0].nodes.len() < 3 { return Err(E) }
+            for (id, k) in v {
+                let l = d.world(*id).inverse() * c;
+                d.edit(*id, |n| if let Kind::Path(s) = &mut n.kind { if let Some(n) = s.iter_mut().flat_map(|s| &mut s.nodes).nth(*k) { let m = l - n.p; n.shift(m) } });
+            }
+            let id = join(d, *a, *b)?;
+            return Ok((id, at(d, id).unwrap_or(0)));
+        }
+    }
+    // nodi in fila sullo stesso tracciato
+    let id = v[0].0;
+    if v.iter().any(|x| x.0 != id) { return Err(E) }
+    let mut s = subs(d, id).ok_or(E)?;
+    let mut base = 0;
+    let i = s.iter().position(|p| { let hit = (base..base + p.nodes.len()).contains(&v[0].1); if !hit { base += p.nodes.len() } hit }).ok_or(E)?;
+    let n = s[i].nodes.len();
+    let mut pick = vec![false; n];
+    for x in v { *pick.get_mut(x.1.checked_sub(base).ok_or(E)?).ok_or(E)? = true }
+    let m = pick.iter().filter(|p| **p).count();
+    // il primo della fila è scelto e quello prima no; su un tracciato chiuso la fila può passare per l'inizio
+    let first = (0..n).find(|k| pick[*k] && if *k == 0 { !s[i].closed || !pick[n - 1] } else { !pick[*k - 1] }).ok_or(E)?;
+    if m < 2 || n - m < 1 || (0..m).any(|k| !pick[(first + k) % n] || (first + k >= n && !s[i].closed)) { return Err(E) }
+    let l = d.world(id).inverse() * c;
+    let (a, b) = (s[i].nodes[first], s[i].nodes[(first + m - 1) % n]);
+    s[i].nodes[first] = PNode { p: l, hin: a.hin + (l - a.p), hout: b.hout + (l - b.p), smooth: false };
+    let mut k = 0;
+    s[i].nodes.retain(|_| { k += 1; k - 1 == first || !pick[k - 1] });
+    d.edit(id, |n| n.kind = Kind::Path(s));
+    Ok((id, at(d, id).unwrap_or(0)))
+}
 /// Le due estremità più vicine fra due tracciati aperti (o quelle di uno solo).
 pub fn nearest_ends(d: &Doc, sel: &[Id]) -> Option<((Id, usize), (Id, usize))> {
     let mut e: Vec<(Id, usize, usize, Point)> = vec![];
@@ -930,6 +978,20 @@ pub fn bucket(d: &mut Doc, p: Point, gap: f64, paint: Paint, layer: Id) -> Resul
     }
     let mut sh = vec![];
     leaves(d, &d.layers, Affine::IDENTITY, &mut sh, None);
+    // una rete ha già le sue zone: il colore va lì dentro, senza forme nuove
+    for s in sh.iter().rev() {
+        let w = d.world(s.id);
+        if let Some(Kind::Net(net)) = d.node(s.id).map(|n| &n.kind) {
+            if w.determinant().abs() < 1e-12 { continue }
+            let Some(k) = net.face_at(w.inverse() * p) else { continue };
+            if !d.walk_editable().iter().any(|(n, _)| n.id == s.id) { break }
+            let mut q = paint;
+            q.transform(w.inverse());
+            d.edit(s.id, |n| if let Kind::Net(net) = &mut n.kind { net.faces[k].paint = Some(q) });
+            return Ok(s.id);
+        }
+        if s.fill && geom::poly_contains(&geom::to_poly(&s.path, s.eo), p) { break }
+    }
     if sh.is_empty() {
         return Err("ui.bucket_open");
     }
@@ -1266,6 +1328,26 @@ mod tests {
         add(d, l, Node::new("l", Kind::Path(vec![SubPath { nodes: p.iter().map(|p| PNode::corner((*p).into())).collect(), closed: false }]), vec![AppItem::stroke(Stroke::new(Color::black(), 1.))]))
     }
     #[test]
+    fn fuses() {
+        let mut d = Doc::new(100., 100.);
+        let a = open_line(&mut d, &[(0., 0.), (10., 0.), (20., 0.), (30., 0.)]);
+        let b = open_line(&mut d, &[(30., 10.), (60., 10.)]);
+        // due tracciati: un punto a metà strada
+        assert_eq!(fuse(&mut d, &[(a, 3), (b, 0)]), Ok((a, 3)));
+        assert!(d.node(b).is_none());
+        let p = |d: &Doc, id: Id| constraints::points(d.node(id).unwrap());
+        assert_eq!((p(&d, a).len(), p(&d, a)[3]), (5, Point::new(30., 5.)));
+        // nodi in fila
+        assert_eq!(fuse(&mut d, &[(a, 2), (a, 1)]), Ok((a, 1)));
+        assert_eq!((p(&d, a).len(), p(&d, a)[1]), (4, Point::new(15., 0.)));
+        // non in fila, o uno solo
+        assert!(fuse(&mut d, &[(a, 0), (a, 2)]).is_err() && fuse(&mut d, &[(a, 0)]).is_err());
+        // su un tracciato chiuso la fila passa per l'inizio
+        d.edit(a, |n| if let Kind::Path(s) = &mut n.kind { s[0].closed = true });
+        fuse(&mut d, &[(a, 3), (a, 0)]).unwrap();
+        assert_eq!((p(&d, a).len(), p(&d, a).contains(&Point::new(30., 5.))), (3, true));
+    }
+    #[test]
     fn joins() {
         let mut d = Doc::new(200., 200.);
         let a = open_line(&mut d, &[(0., 0.), (50., 0.)]);
@@ -1301,6 +1383,18 @@ mod tests {
         d.edit(c, |n| if let Kind::Path(s) = &mut n.kind { s[0].nodes[1].p = Point::new(160., 93.); s[0].nodes[1].hin = s[0].nodes[1].p; s[0].nodes[1].hout = s[0].nodes[1].p });
         assert!(bucket(&mut d, Point::new(100., 60.), 0., red(), l).is_err());
         assert!(bucket(&mut d, Point::new(100., 60.), 10., red(), l).is_ok());
+    }
+    #[test]
+    fn bucket_colors_one_region_of_a_network() {
+        let (mut d, a, b) = two();
+        let l = d.layers[0].id;
+        let n = network(&mut d, &[a, b]).unwrap();
+        let count = d.walk().len();
+        let blue = Paint::Solid(Color::rgb(0., 0., 1.));
+        assert_eq!(bucket(&mut d, Point::new(15., 15.), 0., blue.clone(), l), Ok(n));
+        assert_eq!(d.walk().len(), count);
+        let Kind::Net(net) = &d.node(n).unwrap().kind else { panic!() };
+        assert_eq!((net.faces.len(), net.faces.iter().filter(|f| f.paint.as_ref() == Some(&blue)).count()), (3, 1));
     }
     #[test]
     fn bucket_recolors_and_keeps_strokes() {

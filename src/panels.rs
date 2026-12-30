@@ -36,6 +36,10 @@ pub struct Panels {
     pub tab1: u8,
     tab2: u8,
     tab3: u8,
+    /// ultima posizione mostrata nella Cronologia, per seguirla quando cambia
+    hist: (Id, At),
+    /// tracciati a Penna con i punti in vista
+    open: std::collections::HashSet<Id>,
     right: bool,
     spot: String,
     rename: Option<(Id, String)>,
@@ -53,22 +57,35 @@ pub struct Panels {
     expr: String,
     gpan: egui::Vec2,
     wire: Option<(Id, bool)>,
-    gsel: Option<Id>,
+    /// nodi scelti nel grafo
+    gsel: std::collections::HashSet<Id>,
+    /// selezione rettangolare in corso: da dove parte e cosa era già scelto
+    gmark: Option<(egui::Vec2, std::collections::HashSet<Id>)>,
+    /// l'ultimo clic è stato nel pannello dei nodi: Canc riguarda i nodi, non l'oggetto
+    gkey: bool,
+    /// ingrandimento del grafo e punto in cui aggiungere un nodo
+    gz: f32,
+    gspot: egui::Vec2,
     optical: bool,
     to_board: bool,
 }
 impl Default for Panels {
     fn default() -> Self {
         Panels {
-            bottom: None, item: None, stop: 0, width_base: None, mode: Mode::Hsv, tab1: 0, tab2: 0, tab3: 0, right: true, spot: tr("ui.spot_name_sample").into(),
+            bottom: None, item: None, stop: 0, width_base: None, mode: Mode::Hsv, tab1: 0, tab2: 0, tab3: 0, hist: Default::default(), open: Default::default(), right: true, spot: tr("ui.spot_name_sample").into(),
             rename: None, drag: None, closed: Default::default(), msg: String::new(), branch: String::new(), conflicts: vec![], dist: 50.,
-            font: String::new(), cell: None, next: None, prop: Prop::W, expr: String::new(), gpan: egui::Vec2::ZERO, wire: None, gsel: None, optical: false, to_board: false,
+            font: String::new(), cell: None, next: None, prop: Prop::W, expr: String::new(), gpan: egui::Vec2::ZERO, wire: None, gsel: Default::default(), gmark: None, gkey: false, gz: 1., gspot: egui::Vec2::ZERO, optical: false, to_board: false,
         }
     }
 }
 impl Panels {
     pub fn color_mode(&mut self, cmyk: bool) {
         self.mode = if cmyk { Mode::Cmyk } else { Mode::Hsv };
+    }
+    /// Riporta il pannello dei nodi alla vista di partenza.
+    pub fn graph_home(&mut self) {
+        (self.gpan, self.gz) = (egui::Vec2::ZERO, 1.);
+        self.gsel.clear();
     }
     pub fn window_menu(&mut self, ui: &mut Ui) {
         ui.checkbox(&mut self.right, tr("ui.side_panels"));
@@ -77,7 +94,7 @@ impl Panels {
         if ui.checkbox(&mut g, tr("ui.procedural_nodes")).changed() { self.bottom = g.then_some(Bottom::Graph) }
         if ui.checkbox(&mut s, tr("ui.spreadsheet")).changed() { self.bottom = s.then_some(Bottom::Sheet) }
         ui.separator();
-        for (n, a, b) in [(tr("ui.color"), 1, 0), (tr("ui.swatches"), 1, 1), (tr("ui.gradient"), 1, 2), (tr("ui.properties"), 2, 0), (tr("ui.appearance"), 2, 1), (tr("ui.effects"), 2, 2), (tr("ui.constraints"), 2, 3), (tr("ui.layers"), 3, 0), (tr("ui.versions"), 3, 1), (tr("ui.artboards"), 3, 2)] {
+        for (n, a, b) in [(tr("ui.color"), 1, 0), (tr("ui.swatches"), 1, 1), (tr("ui.gradient"), 1, 2), (tr("ui.properties"), 2, 0), (tr("ui.appearance"), 2, 1), (tr("ui.effects"), 2, 2), (tr("ui.constraints"), 2, 3), (tr("ui.layers"), 3, 0), (tr("ui.history"), 3, 1), (tr("ui.versions"), 3, 2), (tr("ui.artboards"), 3, 3)] {
             if ui.button(n).clicked() {
                 self.right = true;
                 match a { 1 => self.tab1 = b, 2 => self.tab2 = b, _ => self.tab3 = b }
@@ -110,6 +127,28 @@ pub fn swatch(ui: &mut Ui, c: &mut Color) -> bool {
 fn num(ui: &mut Ui, v: &mut f64, speed: f64) -> bool {
     ui.add(egui::DragValue::new(v).speed(speed).max_decimals(2)).changed()
 }
+/// Schede con icona. Se il pannello è stretto i nomi restano solo nel suggerimento.
+fn icon_tabs(ui: &mut Ui, cur: &mut u8, names: &[(&str, &str)]) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.), Sense::hover());
+    ui.painter().rect_filled(r, 0., Color32::from_gray(44));
+    let text: Vec<_> = names.iter().map(|n| ui.painter().layout_no_wrap(n.1.to_string(), FontId::proportional(12.), Color32::PLACEHOLDER)).collect();
+    let wide = text.iter().map(|g| g.size().x + 31.).sum::<f32>() + names.len() as f32 <= r.width();
+    let mut x = r.min.x;
+    for (i, ((icon, name), g)) in names.iter().zip(text).enumerate() {
+        let on = *cur == i as u8;
+        let w = if wide { g.size().x + 31. } else { 40. };
+        let b = egui::Rect::from_min_size(pos2(x, r.min.y), vec2(w, 25.));
+        let resp = ui.interact(b, ui.id().with(("tab", *name)), Sense::click());
+        if on { ui.painter().rect_filled(b, 0., Color32::from_gray(56)); }
+        let c = Color32::from_gray(if on || resp.hovered() { 240 } else { 165 });
+        let at = if wide { b.min.x + 14. } else { b.center().x };
+        icons::draw(ui.painter(), egui::Rect::from_center_size(pos2(at, b.center().y), vec2(15., 15.)), icon, c);
+        if wide { ui.painter().galley(pos2(b.min.x + 25., b.center().y - g.size().y / 2.), g, c); }
+        if (if wide { resp } else { resp.on_hover_text(*name) }).clicked() { *cur = i as u8 }
+        x += w + 1.;
+    }
+    ui.add_space(3.);
+}
 fn tabs(ui: &mut Ui, cur: &mut u8, names: &[&str]) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.), Sense::hover());
     ui.painter().rect_filled(r, 0., Color32::from_gray(44));
@@ -137,6 +176,7 @@ fn when(t: u64) -> String {
 }
 impl App {
     pub fn panels(&mut self, ctx: &egui::Context) {
+        if !self.pn.right || self.pn.tab3 != 1 { self.cv.light = None }
         if let Some(b) = self.pn.bottom {
             egui::TopBottomPanel::bottom("sotto").resizable(true).default_height(230.).height_range(140. ..=600.).show(ctx, |ui| match b {
                 Bottom::Graph => self.graph_panel(ui),
@@ -145,7 +185,7 @@ impl App {
         }
         if !self.pn.right { return }
         let f = egui::Frame::new().fill(Color32::from_gray(56));
-        egui::SidePanel::right("pannelli").resizable(true).default_width(296.).width_range(270. ..=460.).frame(f).show(ctx, |ui| {
+        egui::SidePanel::right("pannelli").resizable(true).default_width(316.).width_range(270. ..=460.).frame(f).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 4.;
             let h = ui.available_height();
             let pad = egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 4));
@@ -158,10 +198,10 @@ impl App {
                 })));
             });
             egui::TopBottomPanel::bottom("p3").resizable(true).default_height(h * 0.34).height_range(120. ..=(h - 420.).max(121.)).frame(f).show_inside(ui, |ui| {
-                tabs(ui, &mut self.pn.tab3, &[tr("ui.layers"), tr("ui.versions"), tr("ui.artboards")]);
+                icon_tabs(ui, &mut self.pn.tab3, &[(icons::LAYERS, tr("ui.layers")), (icons::WATCH, tr("ui.history")), (icons::CARD, tr("ui.versions")), (icons::PAGE_PLUS, tr("ui.artboards"))]);
                 match self.pn.tab3 {
                     0 => self.layers(ui),
-                    k => { pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s3").auto_shrink(false).show(ui, |ui| if k == 1 { self.versions(ui) } else { self.boards(ui) })); }
+                    k => { pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s3").auto_shrink(false).show(ui, |ui| match k { 1 => self.history_panel(ui), 2 => self.versions(ui), _ => self.boards(ui) })); }
                 }
             });
             egui::CentralPanel::default().frame(f).show_inside(ui, |ui| {
@@ -183,6 +223,7 @@ impl App {
         let all = crate::scene::local_bounds(d, n);
         match (self.part(), &n.kind) {
             (Some(Part::Text(i, r)), _) if i == id => crate::scene::text_layout(d, n).and_then(|(l, m)| l.cells.iter().filter(|c| r.contains(&c.at)).map(|c| (m * c.m).transform_rect_bbox(kurbo::Rect::new(0., -c.up, c.adv, c.down))).reduce(|a, b| a.union(b))),
+            (Some(Part::Face(i, k)), Kind::Net(net)) if i == id => net.faces.get(k).map(|f| path_bbox(&net.face_path(f))),
             (Some(Part::Chart(i, k)), Kind::Chart(c)) if i == id => Some(path_bbox(&c.part_path(k))),
             _ => None,
         }.filter(|r| r.area() > 0.).unwrap_or(all)
@@ -573,6 +614,7 @@ impl App {
             }
             Kind::Net(net) => {
                 ui.label(trf("ui.network_nodes_edges_regions", &[net.verts.len().to_string(), net.edges.len().to_string(), net.faces.len().to_string()]));
+                ui.weak(tr("ui.net_hint"));
                 ui.horizontal_wrapped(|ui| for f in net.faces.iter_mut() { if let Some(Paint::Solid(c)) = &mut f.paint { swatch(ui, c); } });
             }
             Kind::Clone(o) => if ui.button(tr("ui.select_the_original")).clicked() { let o = *o; self.tab().sel = vec![o] },
@@ -650,7 +692,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(16., 14.), Sense::hover());
                 if let Some(col) = col { ui.painter().rect_filled(r, 2., c32(&col)); }
                 if ui.selectable_label(cur == Some(k), c.part_name(k)).clicked() { self.chart_part = Some((id, k)); self.pn.item = None }
-                if c.parts.iter().any(|p| p.key == k) && icons::button(ui, icons::TRASH, 16., false, tr("ui.chart_reset_part")).clicked() { c.parts.retain(|p| p.key != k) }
+                if c.parts.iter().any(|p| p.key == k) && icons::button(ui, icons::RESET, 16., false, tr("ui.chart_reset_part")).clicked() { c.parts.retain(|p| p.key != k) }
             });
         }
     }
@@ -667,11 +709,14 @@ impl App {
         };
         if matches!(n.kind, Kind::Group { .. } | Kind::Blend { .. } | Kind::Clone(_) | Kind::Image(_)) { ui.weak(tr("ui.this_item_has_no_appearance_of_its_own")); return }
         let mut st = n.style.clone();
+        let mut new = None;
         ui.horizontal(|ui| {
-            if ui.button(tr("ui.add_fill")).clicked() { st.push(AppItem::fill(Paint::Solid(Color::rgb8(120, 170, 255)))) }
-            if ui.button(tr("ui.add_stroke")).clicked() { let mut s = Stroke::new(Color::black(), 4.); s.join = Join::Round; st.push(AppItem::stroke(s)) }
+            if ui.button(tr("ui.add_fill")).clicked() { st.push(AppItem::fill(Paint::Solid(Color::rgb8(120, 170, 255)))); new = Some(Slot::Fill) }
+            if ui.button(tr("ui.add_stroke")).clicked() { let mut s = Stroke::new(Color::black(), 4.); s.join = Join::Round; st.push(AppItem::stroke(s)); new = Some(Slot::Stroke) }
         });
-        let cur = self.item_of(&n);
+        // la voce appena aggiunta è quella su cui si vuole lavorare
+        if let Some(s) = new { (self.pn.item, self.pn.stop, self.slot) = (Some(st.len() - 1), 0, s) }
+        let cur = if new.is_some() { self.pn.item } else { self.item_of(&n) };
         let (mut mv, mut del) = (None, None);
         for i in (0..st.len()).rev() {
             let on = cur == Some(i);
@@ -983,6 +1028,57 @@ impl App {
         });
     }
     // ---------- Versioni ----------
+    /// Tutte le modifiche dall'apertura del documento: un clic riporta il disegno a quel momento.
+    fn history_panel(&mut self, ui: &mut Ui) {
+        struct Row { text: String, at: At, pen: Option<(Id, usize)>, on: bool, done: bool }
+        let (v, cur) = self.history();
+        // la più recente in alto, anche fra i punti di un tracciato
+        let mut rows = vec![];
+        for (i, e) in v.into_iter().enumerate().rev() {
+            let open = e.pen.is_some_and(|p| self.pn.open.contains(&p.0));
+            let half = i == cur.0 && cur.1 > 0;
+            rows.push(Row { text: e.label, at: (i + 1, 0), pen: e.pen, on: cur == (i + 1, 0) || half && !open, done: i < cur.0 || half });
+            for j in (1..=e.pen.filter(|_| open).map_or(0, |p| p.1)).rev() {
+                rows.push(Row { text: trf("ui.pen_point_n", &[j.to_string()]), at: (i, j), pen: None, on: cur == (i, j), done: (i, j) <= cur });
+            }
+        }
+        rows.push(Row { text: tr(if self.t().cut { "ui.history_oldest" } else { "ui.history_start" }).into(), at: (0, 0), pen: None, on: cur == (0, 0), done: true });
+        let now = (self.t().uid, cur);
+        let moved = std::mem::replace(&mut self.pn.hist, now) != now;
+        let (mut go, mut over) = (None, None);
+        ui.spacing_mut().item_spacing.y = 0.;
+        for w in &rows {
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::click());
+            if w.on && moved { resp.scroll_to_me(None) }
+            if !ui.is_rect_visible(r) { continue }
+            let arrow = w.pen.map(|p| {
+                let b = egui::Rect::from_min_size(r.min, vec2(20., 22.));
+                (p, b, ui.interact(b, ui.id().with(("punti", p.0)), Sense::click()))
+            });
+            if resp.hovered() || arrow.as_ref().is_some_and(|a| a.2.hovered()) { over = Some(w.at) }
+            let hot = over == Some(w.at);
+            if w.on || hot { ui.painter().rect_filled(r, 3., if w.on { ui.visuals().selection.bg_fill } else { Color32::from_gray(70) }); }
+            let c = Color32::from_gray(if w.on { 255 } else if w.done { 215 } else { 125 });
+            let mut end = r.max.x - 8.;
+            if let Some((p, b, a)) = arrow {
+                let open = self.pn.open.contains(&p.0);
+                icons::draw(ui.painter(), egui::Rect::from_center_size(b.center(), vec2(12., 12.)), if open { icons::DOWN } else { icons::RIGHT }, c);
+                if a.on_hover_text(tr("ui.pen_points_show")).clicked() { if open { self.pn.open.remove(&p.0); } else { self.pn.open.insert(p.0); } }
+                let g = ui.painter().layout_no_wrap(trf("ui.pen_points", &[p.1.to_string()]), FontId::proportional(11.), c.gamma_multiply(0.75));
+                end -= g.size().x;
+                ui.painter().galley(pos2(end, r.center().y - g.size().y / 2.), g, c);
+                end -= 6.;
+            }
+            let x = r.min.x + if w.at.1 > 0 { 38. } else { 22. };
+            let mut job = egui::text::LayoutJob::simple_singleline(w.text.clone(), FontId::proportional(12.5), c);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(end - x);
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(x, r.center().y - g.size().y / 2.), g, c);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { go = Some(w.at) }
+        }
+        if let Some(k) = go.filter(|k| *k != cur) { self.go_to(k) }
+        self.light(over.filter(|_| go.is_none()));
+    }
     fn versions(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let e = ui.add(egui::TextEdit::singleline(&mut self.pn.msg).hint_text(tr("ui.describe_this_version")).desired_width(ui.available_width() - 78.));
@@ -1200,39 +1296,136 @@ impl App {
         if out != sh { self.change(tr("ui.spreadsheet"), |d| d.sheet = out) }
     }
     // ---------- Grafo ----------
+    /// Canc con il pannello dei nodi attivo: toglie il nodo scelto. false: tocca all'oggetto.
+    pub fn graph_delete(&mut self) -> bool {
+        if self.pn.bottom != Some(Bottom::Graph) || !self.pn.gkey { return false }
+        let Some((id, mut g)) = self.first().and_then(|n| if let Kind::Graph(g) = &n.kind { Some((n.id, g.clone())) } else { None }) else { return false };
+        let some = g.nodes.iter().any(|n| self.pn.gsel.contains(&n.id));
+        let gone = self.graph_picked(&g);
+        if gone.is_empty() { self.say(tr(if some { "ui.graph_output_stays" } else { "ui.graph_pick_node" })) } else {
+            gone.iter().for_each(|i| g.remove(*i));
+            self.pn.gsel.clear();
+            self.change(tr(if gone.len() > 1 { "ui.delete_nodes" } else { "ui.delete_node" }), |d| d.edit(id, |n| n.kind = Kind::Graph(g)));
+        }
+        true
+    }
+    /// Nodi scelti che si possono eliminare.
+    fn graph_picked(&self, g: &nodes::Graph) -> Vec<Id> {
+        g.nodes.iter().filter(|n| n.op != GOp::Output && self.pn.gsel.contains(&n.id)).map(|n| n.id).collect()
+    }
+    /// Esc con il pannello dei nodi attivo: lascia i nodi scelti, non il grafo.
+    pub fn graph_none(&mut self) -> bool {
+        let on = self.pn.bottom == Some(Bottom::Graph) && self.pn.gkey && self.first().is_some_and(|n| matches!(n.kind, Kind::Graph(_)));
+        if on { self.pn.gsel.clear() }
+        on
+    }
+    /// Ctrl+A con il pannello dei nodi attivo.
+    pub fn graph_all(&mut self) -> bool {
+        if self.pn.bottom != Some(Bottom::Graph) || !self.pn.gkey { return false }
+        let Some(ids) = self.first().and_then(|n| if let Kind::Graph(g) = &n.kind { Some(g.nodes.iter().map(|n| n.id).collect()) } else { None }) else { return false };
+        self.pn.gsel = ids;
+        true
+    }
     fn graph_panel(&mut self, ui: &mut Ui) {
         let sel = self.first().and_then(|n| if let Kind::Graph(g) = &n.kind { Some((n.id, g.clone())) } else { None });
-        let mut add = None;
+        let (mut add, mut fit, mut step) = (None, false, 1_f32);
         ui.horizontal(|ui| {
             ui.strong(tr("ui.procedural_nodes"));
             if sel.is_some() {
-                ui.menu_button(tr("ui.add_graph_node"), |ui| nodes::SPECS.iter().skip(1).for_each(|s| if ui.button(tr(s.name)).clicked() { add = Some(s.op); ui.close_menu() }));
-                ui.weak(tr("ui.drag_from_an_output_right_to_an_input"));
+                ui.menu_button(tr("ui.add_graph_node"), |ui| nodes::SPECS.iter().skip(1).for_each(|s| if ui.button(tr(s.name)).clicked() { add = Some((s.op, None)); ui.close_menu() }));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.button(tr("ui.close")).clicked() { self.pn.bottom = None });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(tr("ui.close")).clicked() { self.pn.bottom = None }
+                if sel.is_some() {
+                    ui.separator();
+                    if ui.button(tr("ui.graph_fit")).clicked() { fit = true }
+                    if ui.small_button("+").clicked() { step = 1.25 }
+                    if ui.add(egui::Button::new(format!("{:.0}%", self.pn.gz * 100.)).frame(false)).on_hover_text("100%").clicked() { step = 1. / self.pn.gz }
+                    if ui.small_button("-").clicked() { step = 0.8 }
+                }
+                if sel.is_some() { ui.add(egui::Label::new(egui::RichText::new(tr("ui.drag_from_an_output_right_to_an_input")).weak()).truncate()); }
+            });
         });
-        let Some((id, old)) = sel else { ui.weak(tr("ui.select_a_graph_or_create_one_with")); return };
+        let Some((id, old)) = sel else { 
+            ui.weak(tr("ui.select_a_graph_or_create_one_with"));
+            // senza questo il pannello si restringe e resta piccolo anche dopo
+            ui.allocate_space(ui.available_size());
+            return
+        };
         let mut g = old.clone();
         let (r, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let p = ui.painter_at(r);
         p.rect_filled(r, 0., Color32::from_gray(40));
-        if bg.dragged() { self.pn.gpan += bg.drag_delta() }
-        if bg.clicked() { self.pn.gsel = None }
-        let o = r.min + self.pn.gpan;
-        if let Some(op) = add {
-            let c = r.center() - o;
-            let n = GNode::new(op, [c.x - 80., c.y - 40.]);
-            self.pn.gsel = Some(n.id);
-            g.nodes.push(n);
+        // come sulla tavola: trascinare seleziona; Spazio, tasto centrale e rotellina spostano la vista
+        const LEFT: egui::PointerButton = egui::PointerButton::Primary;
+        let (space, mid, from, delta, scroll, add_to) = ui.input(|i| (i.key_down(egui::Key::Space), i.pointer.middle_down(), i.pointer.press_origin(), if i.pointer.any_pressed() { egui::Vec2::ZERO } else { i.pointer.delta() }, i.smooth_scroll_delta, i.modifiers.shift));
+        let space = space && !ui.ctx().wants_keyboard_input();
+        let inside = ui.rect_contains_pointer(r);
+        let pan = (mid || space && ui.input(|i| i.pointer.primary_down())) && from.is_some_and(|m| r.contains(m)) && self.pn.gmark.is_none();
+        if pan { self.pn.gpan += delta }
+        let wheel = ui.input(|i| i.zoom_delta());
+        if inside && wheel != 1. { step = wheel } else if inside { self.pn.gpan += scroll }
+        if step != 1. {
+            // il punto sotto il mouse resta fermo; con i pulsanti, il centro
+            let at = ui.input(|i| i.pointer.hover_pos()).filter(|_| inside).unwrap_or(r.center()) - r.min;
+            let z = (self.pn.gz * step).clamp(0.25, 2.5);
+            self.pn.gpan = at - (at - self.pn.gpan) * (z / self.pn.gz);
+            self.pn.gz = z;
+        }
+        if pan || space && inside { ui.ctx().set_cursor_icon(if pan { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }) }
+        let mut clear = false;
+        let alone = old.nodes.iter().all(|n| n.op == GOp::Output);
+        // i nodi si aggiungono dove si è fatto clic
+        if bg.secondary_clicked() { self.pn.gspot = ui.input(|i| i.pointer.interact_pos()).map(|m| (m - r.min - self.pn.gpan) / self.pn.gz).unwrap_or_default() }
+        bg.context_menu(|ui| {
+            ui.weak(tr("ui.graph_add"));
+            for s in nodes::SPECS.iter().skip(1) { if ui.button(tr(s.name)).clicked() { add = Some((s.op, Some(self.pn.gspot))); ui.close_menu() } }
+            ui.separator();
+            if ui.add_enabled(!alone, egui::Button::new(tr("ui.graph_clear"))).clicked() { clear = true; ui.close_menu() }
+        });
+        if bg.clicked() && !add_to && !space { self.pn.gsel.clear() }
+        if let (true, false, Some(m)) = (bg.drag_started_by(LEFT), space, from) {
+            self.pn.gmark = Some(((m - r.min - self.pn.gpan) / self.pn.gz, if add_to { self.pn.gsel.clone() } else { Default::default() }));
+        }
+        // i menu a comparsa stanno su un altro piano e non contano
+        if let Some(m) = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten()) {
+            if ui.ctx().layer_id_at(m).is_none_or(|l| l.order == egui::Order::Background) { self.pn.gkey = r.contains(m) }
         }
         const W: f32 = 178.;
         const H: f32 = 21.;
-        let rect = |n: &GNode| egui::Rect::from_min_size(o + vec2(n.pos[0], n.pos[1]), vec2(W, 26. + H * (n.geo_in.len() + n.vals.len() + (n.op == GOp::Object) as usize) as f32 + 4.));
-        let outp = |n: &GNode| rect(n).right_top() + vec2(0., 12.);
-        let inp = |n: &GNode, i: usize| rect(n).left_top() + vec2(0., 26. + H * (i as f32 + 0.5));
+        let size = |n: &GNode| vec2(W, 26. + H * (n.geo_in.len() + n.vals.len() + (n.op == GOp::Object) as usize) as f32 + 4.);
+        if fit {
+            if let Some(b) = g.nodes.iter().map(|n| egui::Rect::from_min_size(pos2(n.pos[0], n.pos[1]), size(n))).reduce(|a, b| a.union(b)) {
+                self.pn.gz = ((r.width() - 40.) / b.width()).min((r.height() - 24.) / b.height()).clamp(0.25, 1.);
+                self.pn.gpan = r.size() / 2. - b.center().to_vec2() * self.pn.gz;
+            }
+        }
+        let z = self.pn.gz;
+        let o = r.min + self.pn.gpan;
+        if let Some((op, at)) = add {
+            let c = at.unwrap_or((r.center() - o) / z - vec2(80., 40.));
+            let n = GNode::new(op, [c.x, c.y]);
+            (self.pn.gsel, self.pn.gkey) = ([n.id].into(), true);
+            g.nodes.push(n);
+        }
+        // caselle e menu dentro i nodi seguono l'ingrandimento
+        let outer = ui;
+        let mut inner = outer.new_child(egui::UiBuilder::new().max_rect(r));
+        let ui = &mut inner;
+        ui.set_clip_rect(r.intersect(outer.clip_rect()));
+        if z != 1. {
+            let st = ui.style_mut();
+            st.text_styles.values_mut().for_each(|f| f.size *= z);
+            let s = &mut st.spacing;
+            (s.button_padding, s.interact_size, s.item_spacing) = (s.button_padding * z, s.interact_size * z, s.item_spacing * z);
+            (s.icon_width, s.icon_width_inner, s.icon_spacing, s.combo_width) = (s.icon_width * z, s.icon_width_inner * z, s.icon_spacing * z, s.combo_width * z);
+        }
+        let rect = |n: &GNode| egui::Rect::from_min_size(o + vec2(n.pos[0], n.pos[1]) * z, size(n) * z);
+        let outp = |n: &GNode| rect(n).right_top() + vec2(0., 12.) * z;
+        let inp = |n: &GNode, i: usize| rect(n).left_top() + vec2(0., 26. + H * (i as f32 + 0.5)) * z;
         let (geo_c, num_c) = (Color32::from_rgb(80, 200, 170), Color32::from_rgb(235, 180, 70));
         let wire = |a: egui::Pos2, b: egui::Pos2, c: Color32| {
-            let k = ((b.x - a.x).abs() * 0.5).max(30.);
+            let k = ((b.x - a.x).abs() * 0.5).max(30. * z);
             p.add(egui::epaint::CubicBezierShape::from_points_stroke([a, a + vec2(k, 0.), b - vec2(k, 0.), b], false, Color32::TRANSPARENT, Line::new(2_f32, c)));
         };
         for n in &g.nodes {
@@ -1240,63 +1433,91 @@ impl App {
                 if let Some(s) = f.and_then(|f| g.get(f)) { wire(outp(s), inp(n, i), if i < n.geo_in.len() { geo_c } else { num_c }) }
             }
         }
+        // primi passi: aggiungere un nodo, poi collegarlo
+        let tip = if g.nodes.iter().all(|n| n.op == GOp::Output) { Some("ui.graph_tip_add") } else if g.nodes.iter().any(|n| n.op == GOp::Output && n.geo_in[0].is_none()) { Some("ui.graph_tip_link") } else { None };
+        if let Some(t) = tip { p.text(pos2(r.center().x, r.max.y - 18.), Align2::CENTER_CENTER, tr(t), FontId::proportional(13.), Color32::from_gray(190)); }
         let ptr = ui.input(|i| i.pointer.latest_pos());
-        let mut del = None;
+        let mut del = false;
+        let picked = self.graph_picked(&g).len();
         let mut link: Option<(Id, usize)> = None;
         let mut unlink = None;
         let doc_ids: Vec<(Id, String)> = self.t().sel.first().map(|_| self.t().doc.walk().iter().filter(|n| n.0.base_path().is_some() || matches!(n.0.kind, Kind::Text(_))).map(|n| (n.0.id, n.0.name.clone())).collect()).unwrap_or_default();
+        let mark = self.pn.gmark.as_ref().zip(ptr).map(|((a, _), m)| egui::Rect::from_two_pos(o + *a * z, m));
+        if let (Some(q), Some((_, base))) = (mark, &self.pn.gmark) {
+            let mut s = base.clone();
+            s.extend(g.nodes.iter().filter(|n| rect(n).intersects(q)).map(|n| n.id));
+            self.pn.gsel = s;
+        }
+        let mut shift = egui::Vec2::ZERO;
         for k in 0..g.nodes.len() {
             let n = &mut g.nodes[k];
             let sp = nodes::spec(n.op);
             let b = rect(n);
             if !r.expand(300.).intersects(b) { continue }
-            let hd = egui::Rect::from_min_size(b.min, vec2(W, 24.));
-            let resp = ui.interact(hd.intersect(r), ui.id().with(("nodo", n.id)), Sense::click_and_drag());
-            if resp.dragged() { n.pos[0] += resp.drag_delta().x; n.pos[1] += resp.drag_delta().y }
-            if resp.clicked() || resp.drag_started() { self.pn.gsel = Some(n.id) }
-            let on = self.pn.gsel == Some(n.id);
-            p.rect(b, 5., Color32::from_gray(62), Line::new(if on { 2. } else { 1_f32 }, if on { Color32::from_rgb(90, 160, 255) } else { Color32::from_gray(28) }), StrokeKind::Middle);
-            p.rect_filled(hd, 5., if sp.out_num { Color32::from_rgb(120, 88, 30) } else if n.op == GOp::Output { Color32::from_rgb(130, 50, 60) } else { Color32::from_rgb(36, 98, 86) });
-            p.with_clip_rect(hd.intersect(r)).text(hd.left_center() + vec2(10., 0.), Align2::LEFT_CENTER, tr(sp.name), FontId::proportional(12.), Color32::WHITE);
+            let hd = egui::Rect::from_min_size(b.min, vec2(W, 24.) * z);
+            let resp = ui.interact(b.intersect(r), ui.id().with(("nodo", n.id)), Sense::click_and_drag());
+            if resp.dragged_by(LEFT) && !pan { shift = resp.drag_delta() / z }
+            let had = self.pn.gsel.contains(&n.id);
+            if resp.clicked() && !space {
+                if !add_to { self.pn.gsel.clear() }
+                if add_to && had { self.pn.gsel.remove(&n.id); } else { self.pn.gsel.insert(n.id); }
+            } else if (resp.drag_started_by(LEFT) && !space || resp.secondary_clicked()) && !had {
+                if !add_to { self.pn.gsel.clear() }
+                self.pn.gsel.insert(n.id);
+            }
+            let on = self.pn.gsel.contains(&n.id);
+            p.rect(b, 5. * z, Color32::from_gray(62), Line::new(if on { 2. } else { 1_f32 }, if on { Color32::from_rgb(90, 160, 255) } else { Color32::from_gray(28) }), StrokeKind::Middle);
+            p.rect_filled(hd, 5. * z, if sp.out_num { Color32::from_rgb(120, 88, 30) } else if n.op == GOp::Output { Color32::from_rgb(130, 50, 60) } else { Color32::from_rgb(36, 98, 86) });
+            p.with_clip_rect(hd.intersect(r)).text(hd.left_center() + vec2(10., 0.) * z, Align2::LEFT_CENTER, tr(sp.name), FontId::proportional(12. * z), Color32::WHITE);
             if n.op != GOp::Output {
-                let q = hd.right_top() + vec2(0., 12.);
-                let resp = ui.interact(egui::Rect::from_center_size(q, vec2(18., 18.)).intersect(r), ui.id().with(("uscita", n.id)), Sense::drag());
-                p.circle_filled(q, 5., if sp.out_num { num_c } else { geo_c });
+                let q = hd.right_top() + vec2(0., 12.) * z;
+                let resp = ui.interact(egui::Rect::from_center_size(q, vec2(18., 18.) * z.max(0.6)).intersect(r), ui.id().with(("uscita", n.id)), Sense::drag());
+                p.circle_filled(q, 5. * z, if sp.out_num { num_c } else { geo_c });
                 if resp.drag_started() { self.pn.wire = Some((n.id, sp.out_num)) }
             }
             let ng = n.geo_in.len();
             for i in 0..ng + n.vals.len() {
-                let q = b.left_top() + vec2(0., 26. + H * (i as f32 + 0.5));
+                let q = b.left_top() + vec2(0., 26. + H * (i as f32 + 0.5)) * z;
                 let is_geo = i < ng;
-                p.circle_filled(q, 4.5, if is_geo { geo_c } else { num_c });
-                let s = ui.interact(egui::Rect::from_center_size(q, vec2(16., 16.)).intersect(r), ui.id().with(("ingresso", n.id, i)), Sense::click());
+                p.circle_filled(q, 4.5 * z, if is_geo { geo_c } else { num_c });
+                let s = ui.interact(egui::Rect::from_center_size(q, vec2(16., 16.) * z).intersect(r), ui.id().with(("ingresso", n.id, i)), Sense::click());
                 if s.clicked() { unlink = Some((n.id, i)) }
-                if self.pn.wire.is_some_and(|w| w.1 != is_geo) && ptr.is_some_and(|m| m.distance(q) < 14.) { link = Some((n.id, i)); p.circle_stroke(q, 8., Line::new(2_f32, Color32::WHITE)); }
-                p.text(q + vec2(10., 0.), Align2::LEFT_CENTER, tr(if is_geo { sp.geo[i] } else { sp.num[i - ng].0 }), FontId::proportional(11.), Color32::from_gray(210));
+                if self.pn.wire.is_some_and(|w| w.1 != is_geo) && ptr.is_some_and(|m| m.distance(q) < 14. * z.max(0.7)) { link = Some((n.id, i)); p.circle_stroke(q, 8. * z, Line::new(2_f32, Color32::WHITE)); }
+                p.text(q + vec2(10., 0.) * z, Align2::LEFT_CENTER, tr(if is_geo { sp.geo[i] } else { sp.num[i - ng].0 }), FontId::proportional(11. * z), Color32::from_gray(210));
                 if !is_geo && n.num_in[i - ng].is_none() {
-                    let vr = egui::Rect::from_min_size(pos2(b.max.x - 70., q.y - 9.), vec2(62., 18.));
+                    let vr = egui::Rect::from_min_size(pos2(b.max.x - 70. * z, q.y - 9. * z), vec2(62., 18.) * z);
                     if r.contains_rect(vr) {
                         let v = &mut n.vals[i - ng];
                         let opt: Vec<&str> = match (n.op, sp.num[i - ng].0) { (GOp::Boolean, _) => vec![tr("ui.union"), tr("ui.difference"), tr("ui.intersect_short"), tr("ui.exclude_short")], (GOp::Math, "node.operation") => vec!["A + B", "A - B", "A x B", "A / B", tr("ui.sin_a_x_b")], _ => vec![] };
                         if opt.is_empty() { ui.put(vr, egui::DragValue::new(v).speed(0.4).max_decimals(2)); } else {
-                            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(vr.expand2(vec2(14., 0.)).translate(vec2(-14., 0.))));
+                            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(vr.expand2(vec2(14., 0.) * z).translate(vec2(-14., 0.) * z)));
                             let k = (*v as usize).min(opt.len() - 1);
-                            egui::ComboBox::from_id_salt(("op", n.id)).width(76.).selected_text(opt[k]).show_ui(&mut c, |ui| for (j, o) in opt.iter().enumerate() { if ui.selectable_label(j == k, *o).clicked() { *v = j as f64 } });
+                            egui::ComboBox::from_id_salt(("op", n.id)).width(76. * z).selected_text(opt[k]).show_ui(&mut c, |ui| for (j, o) in opt.iter().enumerate() { if ui.selectable_label(j == k, *o).clicked() { *v = j as f64 } });
                         }
                     }
                 }
             }
             if n.op == GOp::Object {
-                let vr = egui::Rect::from_min_size(b.min + vec2(8., 27.), vec2(W - 16., 20.));
+                let vr = egui::Rect::from_min_size(b.min + vec2(8., 27.) * z, vec2(W - 16., 20.) * z);
                 if r.contains_rect(vr) {
                     let cur = n.object.and_then(|i| doc_ids.iter().find(|d| d.0 == i)).map(|d| d.1.clone()).unwrap_or(tr("ui.choose_object").into());
                     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(vr));
-                    egui::ComboBox::from_id_salt(("ogg", n.id)).width(W - 24.).selected_text(cur).show_ui(&mut c, |ui| doc_ids.iter().filter(|d| d.0 != id).for_each(|d| drop(ui.selectable_value(&mut n.object, Some(d.0), &d.1))));
+                    egui::ComboBox::from_id_salt(("ogg", n.id)).width((W - 24.) * z).selected_text(cur).show_ui(&mut c, |ui| doc_ids.iter().filter(|d| d.0 != id).for_each(|d| drop(ui.selectable_value(&mut n.object, Some(d.0), &d.1))));
                 }
             }
-            if on && n.op != GOp::Output && !ui.ctx().wants_keyboard_input() && bg.contains_pointer() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) { del = Some(n.id) }
-            resp.context_menu(|ui| if n.op != GOp::Output && ui.button(tr("ui.delete_node")).clicked() { del = Some(n.id); ui.close_menu() });
+            // sull'uscita non c'è niente da fare: nessun menu
+            if n.op != GOp::Output {
+                resp.context_menu(|ui| if ui.button(tr(if picked > 1 { "ui.delete_nodes" } else { "ui.delete_node" })).clicked() { del = true; ui.close_menu() });
+            }
         }
+        if shift != egui::Vec2::ZERO {
+            for n in g.nodes.iter_mut().filter(|n| self.pn.gsel.contains(&n.id)) { n.pos[0] += shift.x; n.pos[1] += shift.y }
+        }
+        if let Some(q) = mark {
+            let c = Color32::from_rgb(90, 160, 255);
+            p.rect(q, 0., c.gamma_multiply(0.12), Line::new(1_f32, c), StrokeKind::Middle);
+        }
+        if !ui.input(|i| i.pointer.primary_down()) { self.pn.gmark = None }
         if let (Some((f, num)), Some(m)) = (self.pn.wire, ptr) {
             if let Some(n) = g.get(f) { wire(outp(n), m, if num { num_c } else { geo_c }) }
         }
@@ -1311,12 +1532,19 @@ impl App {
             self.pn.wire = None;
         }
         if let Some((t, i)) = unlink { if let Some(n) = g.nodes.iter_mut().find(|n| n.id == t) { let ng = n.geo_in.len(); if i < ng { n.geo_in[i] = None } else { n.num_in[i - ng] = None } } }
-        if let Some(d) = del {
-            g.nodes.retain(|n| n.id != d);
-            g.nodes.iter_mut().for_each(|n| n.geo_in.iter_mut().chain(n.num_in.iter_mut()).filter(|x| **x == Some(d)).for_each(|x| *x = None));
+        let mut label = "ui.graph";
+        if del {
+            let v = self.graph_picked(&g);
+            v.iter().for_each(|i| g.remove(*i));
+            label = if v.len() > 1 { "ui.delete_nodes" } else { "ui.delete_node" };
+        }
+        if clear {
+            g.clear();
+            self.pn.gsel.clear();
+            label = "ui.graph_clear";
         }
         if let Some(m) = msg { self.say(m) }
-        if g != old { self.change(tr("ui.graph"), |d| d.edit(id, |n| n.kind = Kind::Graph(g))); }
+        if g != old { self.change(tr(label), |d| d.edit(id, |n| n.kind = Kind::Graph(g))); }
         let _ = Vec2::ZERO;
     }
 }

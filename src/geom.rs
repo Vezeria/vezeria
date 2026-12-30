@@ -1278,6 +1278,29 @@ pub fn build_network(shapes: &[(BezPath, Option<Paint>)]) -> Network {
             }
         }
     }
+    let mut faces = net_faces(&net, eps);
+    let shp: Vec<Poly> = shapes.iter().map(|s| to_poly(&s.0, false)).collect();
+    for f in &mut faces {
+        if let Some(q) = interior(&to_poly(&net.face_path(f), true)) {
+            f.paint = shapes.iter().zip(&shp).rev().find(|(_, p)| poly_contains(p, q)).and_then(|(s, _)| s.1.clone());
+        }
+    }
+    net.faces = faces;
+    net
+}
+/// Distanza sotto cui due punti di una rete sono lo stesso.
+pub fn net_eps(v: &[Point]) -> f64 {
+    let bb = v.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
+    (bb.width().max(bb.height()) * 1e-4).max(1e-4)
+}
+/// Incroci fra due curve: parametri sulla prima e sulla seconda.
+pub fn cross(a: &CubicBez, b: &CubicBez, eps: f64) -> Vec<(f64, f64)> {
+    let mut o = vec![];
+    isect(a, b, (0., 1.), (0., 1.), eps, 0, &mut o);
+    o
+}
+/// Zone chiuse dai bordi di una rete, senza colore.
+pub fn net_faces(net: &Network, eps: f64) -> Vec<NetFace> {
     // semi-spigoli: 2i = avanti, 2i+1 = indietro
     let cub = |h: usize| {
         let e = &net.edges[h / 2];
@@ -1324,14 +1347,7 @@ pub fn build_network(shapes: &[(BezPath, Option<Paint>)]) -> Network {
             faces[i].cycles.push(o);
         }
     }
-    let shp: Vec<Poly> = shapes.iter().map(|s| to_poly(&s.0, false)).collect();
-    for f in &mut faces {
-        if let Some(q) = interior(&to_poly(&net.face_path(f), true)) {
-            f.paint = shapes.iter().zip(&shp).rev().find(|(_, p)| poly_contains(p, q)).and_then(|(s, _)| s.1.clone());
-        }
-    }
-    net.faces = faces;
-    net
+    faces
 }
 pub fn interior(p: &Poly) -> Option<Point> {
     let r = path_bbox(&poly_path(p));

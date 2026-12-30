@@ -97,6 +97,19 @@ pub struct Canvas {
     pen: Vec<PNode>,
     /// tracciato esistente che la Penna sta prolungando: oggetto, sottotracciato, nodi di partenza
     cont: Option<(Id, usize, usize)>,
+    /// tracciato in corso prima di ogni clic della Penna, e passi annullati da ripetere
+    pen_past: Vec<PenStep>,
+    pen_next: Vec<PenStep>,
+    /// revisione del documento all'ultimo annullamento: se poi cambia, i passi non si possono più ripetere
+    pen_rev: u64,
+    /// distingue un disegno a Penna dagli altri nella Cronologia
+    pen_id: Id,
+    /// i punti in corso sono quelli di un tracciato già finito, riaperto dalla Cronologia e non ancora cambiato
+    pen_replay: bool,
+    /// figure della voce di Cronologia sotto il mouse
+    pub light: Option<Light>,
+    /// grafi che adesso non disegnano niente e dove si trovano: sulla tela ne resta un'icona
+    ghosts: ((Id, u64), Vec<(Id, Point)>),
     /// spazi che il Secchiello considera chiusi, in pixel dello schermo
     pub gap: f64,
     pts: Vec<Point>,
@@ -155,13 +168,84 @@ pub struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Canvas {
-            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, gap: 6., pts: vec![], snaps: Default::default(), targets: Default::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
+            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), targets: Default::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
             hit: (None, None), blend: None, measure: None, star_n: 5, poly: false, brush: Some(BrushKind::Taper), size: 12., radius: 0.,
             gmode: GMode::Kind(GradKind::Linear), diff: (Color::rgb8(255, 170, 90), Color::rgb8(50, 70, 170)), deep: false, board: 0, page_crop: false, dropper: false, loupe: None, color_tol: 2., color_strokes: false, picked: None, pen_in: vec![], pen_now: Default::default(), pen_seen: false, pen_force: true, pen_tilt: true, pen_min: 0.03, flip: None, lock: None, pen_at: None, slot_for: None, slot_auto: false, tall: 0., last_sp: Pos2::ZERO,
         }
     }
 }
+type PenStep = (Vec<PNode>, Option<(Id, usize, usize)>);
+/// Come è nato un tracciato: lo stato della Penna prima del primo clic e dopo ognuno.
+pub struct PenLog {
+    pub id: Id,
+    pub steps: Vec<PenStep>,
+}
 impl Canvas {
+    /// Da chiamare prima di ogni clic che cambia il tracciato in corso.
+    fn pen_mark(&mut self) {
+        if self.pen_past.is_empty() { self.pen_id = new_id() }
+        self.pen_past.push((self.pen.clone(), self.cont));
+        self.pen_next.clear();
+        self.pen_replay = false;
+    }
+    fn pen_log(&self) -> PenLog {
+        let mut steps = self.pen_past.clone();
+        steps.push((self.pen.clone(), self.cont));
+        // il doppio clic finale lascia due passi uguali
+        steps.dedup();
+        PenLog { id: self.pen_id, steps }
+    }
+    /// Riprende un tracciato finito com'era dopo il clic `j`.
+    pub fn pen_load(&mut self, l: &PenLog, j: usize, rev: u64) {
+        self.pen_clear();
+        let j = j.min(l.steps.len() - 1);
+        self.pen_past = l.steps[..j].to_vec();
+        (self.pen, self.cont) = l.steps[j].clone();
+        self.pen_next = l.steps[j + 1..].iter().rev().cloned().collect();
+        (self.pen_id, self.pen_rev, self.pen_replay) = (l.id, rev, true);
+    }
+    /// Il tracciato in corso, se è ancora quello finito e annullato `l`.
+    pub fn pen_same(&self, l: Option<&PenLog>) -> bool {
+        self.pen_replay && l.is_some_and(|l| l.id == self.pen_id)
+    }
+    pub fn pen_live(&self) -> (Id, bool) {
+        (self.pen_id, self.cont.is_some() || self.pen_next.last().is_some_and(|s| s.1.is_some()))
+    }
+    pub fn pen_clear(&mut self) {
+        self.pen_replay = false;
+        self.pen.clear();
+        self.cont = None;
+        self.pen_past.clear();
+        self.pen_next.clear();
+    }
+    /// I nodi del tracciato in corso dopo il clic `j` (0: prima del primo).
+    pub fn pen_nodes(&self, j: usize) -> Option<&Vec<PNode>> {
+        let n = self.pen_past.len();
+        match j.cmp(&n) {
+            std::cmp::Ordering::Less => Some(&self.pen_past[j].0),
+            std::cmp::Ordering::Equal => Some(&self.pen),
+            _ => self.pen_next.get((self.pen_next.len() + n).checked_sub(j)?).map(|s| &s.0),
+        }
+    }
+    pub fn pen_can(&self, redo: bool, rev: u64) -> bool {
+        if redo { !self.pen_next.is_empty() && (!self.pen.is_empty() || self.pen_rev == rev) } else { !self.pen.is_empty() }
+    }
+    /// Clic della Penna annullabili e ripetibili adesso.
+    pub fn pen_steps(&self, rev: u64) -> (usize, usize) {
+        (self.pen_past.len(), if self.pen_can(true, rev) { self.pen_next.len() } else { 0 })
+    }
+    /// Annulla o ripete un clic della Penna. false: la Penna non sta disegnando, quindi tocca al documento.
+    pub fn pen_step(&mut self, redo: bool, rev: u64) -> bool {
+        // a metà tracciato il documento non deve cambiare, nemmeno se non c'è un passo da ripetere
+        if !self.pen_can(redo, rev) { return !self.pen.is_empty() }
+        let to = if redo { self.pen_next.pop() } else { self.pen_past.pop() }.unwrap_or_default();
+        let from = (std::mem::replace(&mut self.pen, to.0), std::mem::replace(&mut self.cont, to.1));
+        if redo { self.pen_past.push(from) } else { self.pen_next.push(from) }
+        // il pulsante può essere ancora premuto: la maniglia che si stava tirando non esiste più
+        if matches!(self.drag, Some((Drag::PenH, _))) { self.drag = None }
+        (self.pen_at, self.lock, self.pen_rev) = (None, None, rev);
+        true
+    }
     /// Nessuna operazione in corso con il mouse o la penna.
     pub fn idle(&self) -> bool {
         self.drag.is_none() && self.pen.is_empty()
@@ -172,12 +256,18 @@ impl Canvas {
         self.dropper = false;
         self.picked = None;
         (self.drag, self.base, self.blend, self.measure, self.edit_text, self.preview) = (None, None, None, None, None, None);
-        self.pen.clear();
-        self.cont = None;
+        self.pen_clear();
         self.pts.clear();
         self.hit = (None, None);
         self.hitp = None;
     }
+}
+/// Figure da illuminare. Di quelle che adesso non ci sono si vede la sagoma che avevano.
+pub struct Light {
+    /// scheda, revisione e voce per cui è stato calcolato
+    pub key: (Id, u64, usize),
+    pub shapes: Vec<BezPath>,
+    pub point: Option<Point>,
 }
 fn line(p: &Painter, v: &View, b: &BezPath, st: Line) {
     let k = v.z;
@@ -260,6 +350,7 @@ impl App {
         match s.len() {
             0 => None,
             1 => {
+                if self.cv.ghosts.1.iter().any(|g| g.0 == s[0]) { return None }
                 let n = t.doc.node(s[0])?;
                 Some((t.doc.world(s[0]), scene::local_bounds(&t.doc, n), Some(s[0])))
             }
@@ -278,6 +369,16 @@ impl App {
         if std::mem::take(&mut self.cv.slot_auto) { self.slot = Slot::Fill }
         let only = id.and_then(|i| self.t().doc.node(i)).is_some_and(|n| !n.style.is_empty() && n.style.iter().all(|s| matches!(s.look, Look::Stroke(_))) && !matches!(n.kind, Kind::Net(_)));
         if only && self.slot == Slot::Fill { self.slot = Slot::Stroke; self.cv.slot_auto = true }
+    }
+    fn find_ghosts(&mut self) {
+        let t = self.t();
+        let key = (t.uid, t.rev);
+        if self.cv.ghosts.0 == key { return }
+        let v = t.doc.walk_editable().iter().filter(|(n, _)| matches!(n.kind, Kind::Graph(_)) && scene::local_bounds(&t.doc, n).size().max_side() < 1e-6).map(|(n, w)| (n.id, *w * Point::ZERO)).collect();
+        self.cv.ghosts = (key, v);
+    }
+    fn ghost_at(&self, v: &View, sp: Pos2) -> Option<Id> {
+        self.cv.ghosts.1.iter().rev().find(|g| (v.s(g.1) - sp).abs().max_elem() <= 15.).map(|g| g.0)
     }
     /// Se un pannello si apre in basso e copre l'oggetto scelto, la vista si sposta quanto basta.
     fn keep_in_view(&mut self, r: egui::Rect) {
@@ -484,13 +585,31 @@ impl App {
         Some((i, q.nodes))
     }
     pub fn finish_pen(&mut self, closed: bool) {
+        // riaperto dalla Cronologia e lasciato intero: torna quello che era, con le modifiche che lo seguono
+        if !closed && self.cv.pen_same(self.t().redo.last().and_then(|r| r.2.as_deref())) && !self.cv.pen.is_empty() && self.cv.pen_steps(self.t().rev).1 == 0 {
+            return self.undo(true);
+        }
         self.end_pen(closed, None);
     }
     /// `other`: tracciato raggiunto dalla Penna, assorbito nel risultato.
     fn end_pen(&mut self, closed: bool, other: Option<(Id, usize)>) {
+        let log = self.cv.pen_log();
+        self.end_pen_as(closed, other, log);
+    }
+    /// `log`: i clic da tenere nella Cronologia insieme al tracciato.
+    fn end_pen_as(&mut self, closed: bool, other: Option<(Id, usize)>, log: PenLog) {
+        let t = self.tab();
+        t.last = Default::default();
+        let before = t.rev;
+        self.put_pen(closed, other);
+        let t = self.tab();
+        if let Some(u) = t.undo.last_mut().filter(|_| t.rev != before) { u.2 = Some(Arc::new(log)) }
+    }
+    fn put_pen(&mut self, closed: bool, other: Option<(Id, usize)>) {
         let n = std::mem::take(&mut self.cv.pen);
         self.cv.drag = None;
         let cont = self.cv.cont.take();
+        self.cv.pen_clear();
         if let Some((id, i)) = cont.map(|c| (c.0, c.1)).or(other) {
             if other.is_none() && !closed && cont.is_some_and(|c| c.2 == n.len()) { return }
             let gone = other.filter(|o| *o != (id, i));
@@ -517,11 +636,57 @@ impl App {
                 st.push(AppItem::stroke(Stroke::new(Color::black(), 1.5)));
                 st.retain(|s| matches!(s.look, Look::Stroke(_)));
             }
-            self.insert(tr("ui.pen"), Node::new(tr("ui.path"), Kind::Path(vec![SubPath { nodes: n, closed }]), st));
+            self.insert(tr("ui.pen_path"), Node::new(tr("ui.path"), Kind::Path(vec![SubPath { nodes: n, closed }]), st));
         }
     }
     /// Unisce i due nodi scelti, o le estremità più vicine degli oggetti selezionati.
+    /// Due nodi scelti della stessa rete: si collegano con un bordo nuovo. false: non è il caso.
+    fn join_net(&mut self) -> bool {
+        let t = self.t();
+        let v: Vec<(Id, usize)> = t.nsel.iter().copied().filter(|x| matches!(t.doc.node(x.0).map(|n| &n.kind), Some(Kind::Net(_)))).collect();
+        let net = |i: Id| matches!(t.doc.node(i).map(|n| &n.kind), Some(Kind::Net(_)));
+        if v.is_empty() {
+            // solo la rete, senza nodi scelti
+            if self.tool == Tool::Node && t.sel.len() == 1 && net(t.sel[0]) { self.say(tr("ui.net_pick_two")); return true }
+            return false;
+        }
+        let [(id, a), (other, b)] = v[..] else { self.say(tr("ui.net_pick_two")); return true };
+        if id != other { self.say(tr("ui.net_pick_two")); return true }
+        let mut d = t.doc.clone();
+        let mut ok = false;
+        d.edit(id, |n| if let Kind::Net(n) = &mut n.kind { ok = n.connect(a, b) });
+        if !ok { self.say(tr("ui.net_already_joined")); return true }
+        self.face = None;
+        self.change(tr("ui.join"), |x| *x = d);
+        true
+    }
+    /// Sostituisce i nodi scelti con uno solo, nel loro baricentro.
+    pub fn fuse(&mut self) {
+        let t = self.t();
+        let v = if self.tool == Tool::Node && !t.nsel.is_empty() { t.nsel.clone() } else { ops::nearest_ends(&t.doc, &t.sel).map(|(a, b)| vec![a, b]).unwrap_or_default() };
+        let Some((id, _)) = v.first().copied() else { return self.say(tr("ui.fuse_needs")) };
+        let mut d = t.doc.clone();
+        let r = if matches!(d.node(id).map(|n| &n.kind), Some(Kind::Net(_))) && v.iter().all(|x| x.0 == id) {
+            let k: Vec<usize> = v.iter().map(|x| x.1).collect();
+            let mut r = None;
+            d.edit(id, |n| if let Kind::Net(n) = &mut n.kind { r = n.fuse(&k) });
+            r.map(|k| (id, k)).ok_or("ui.fuse_needs")
+        } else { ops::fuse(&mut d, &v) };
+        match r {
+            Ok(x) => {
+                self.face = None;
+                self.change(tr("ui.fuse_nodes"), |y| *y = d);
+                let node = self.tool == Tool::Node;
+                let t = self.tab();
+                t.nsel = if node { vec![x] } else { vec![] };
+                t.sel.retain(|i| t.doc.find(*i).is_some());
+                if !t.sel.contains(&x.0) { t.sel.push(x.0) }
+            }
+            Err(e) => self.say(tr(e)),
+        }
+    }
     pub fn join(&mut self) {
+        if self.join_net() { return }
         let ends: Vec<(Id, usize)> = self.t().nsel.iter().copied().filter(|(i, k)| matches!(self.t().doc.node(*i).map(|n| &n.kind), Some(Kind::Path(s)) if ops::open_end(s, *k).is_some())).collect();
         let pair = if self.tool == Tool::Node && ends.len() == 2 { Some((ends[0], ends[1])) } else { ops::nearest_ends(&self.t().doc, &self.t().sel) };
         let Some((a, b)) = pair else { return self.say(tr("ui.join_needs_ends")) };
@@ -544,7 +709,9 @@ impl App {
         match ops::bucket(&mut d, q, gap, Paint::Solid(crate::color::native(c)), l) {
             Ok(id) => {
                 self.change(tr("tool.bucket"), |x| *x = d);
-                self.tab().sel = vec![id];
+                // una zona di rete non diventa la selezione: il colore scelto dopo serve alla prossima
+                let net = matches!(self.t().doc.node(id).map(|n| &n.kind), Some(Kind::Net(_)));
+                self.tab().sel = if net { vec![] } else { vec![id] };
                 self.slot = Slot::Fill;
                 self.pn.item = None;
             }
@@ -557,7 +724,10 @@ impl App {
             let ids: std::collections::HashSet<Id> = s.iter().map(|x| x.0).collect();
             for id in ids {
                 let mut empty = false;
-                d.edit(id, |n| if let Kind::Path(p) = &mut n.kind {
+                d.edit(id, |n| if let Kind::Net(net) = &mut n.kind {
+                    net.drop_verts(&s.iter().filter(|x| x.0 == id).map(|x| x.1).collect::<Vec<_>>());
+                    empty = net.edges.is_empty();
+                } else if let Kind::Path(p) = &mut n.kind {
                     let mut k = 0;
                     for q in p.iter_mut() {
                         q.nodes.retain(|_| { k += 1; !s.contains(&(id, k - 1)) });
@@ -569,6 +739,8 @@ impl App {
             }
         });
         self.tab().nsel.clear();
+        self.face = None;
+        self.clean_sel();
     }
     /// modifica i nodi selezionati: riceve il sottotracciato e gli indici scelti
     fn nodes_op(&mut self, label: &str, f: impl Fn(&mut SubPath, &[usize])) {
@@ -713,6 +885,7 @@ impl App {
                 if ui.button(tr("ui.g2_curvature")).on_hover_text(tr("ui.makes_the_curvature_of_the_path")).clicked() { self.nodes_op(tr("ui.g2_continuity"), |s, _| geom::make_g2(s)) }
                 if ui.button(tr("ui.split_here")).clicked() { self.split_nodes() }
                 if ui.button(tr("ui.join")).on_hover_text(tr("ui.join_hint")).clicked() { self.join() }
+                if ui.button(tr("ui.fuse")).on_hover_text(tr("ui.fuse_hint")).clicked() { self.fuse() }
                 if ui.button(tr("ui.close_open")).clicked() { self.nodes_op(tr("ui.close_open_path"), |s, _| s.closed = !s.closed) }
                 if ui.button(tr("ui.convert_to_path")).clicked() { self.convert_to_path() }
                 ui.checkbox(&mut self.comb, tr("ui.curvature_comb"));
@@ -871,6 +1044,7 @@ impl App {
         }
         let v = View { o: r.min, z: self.t().zoom, pan: self.t().pan };
         self.follow_slot();
+        self.find_ghosts();
         self.keep_in_view(r);
         self.cv.center = v.d(r.center());
         self.cv.vis = Rect::from_points(v.d(r.min), v.d(r.max));
@@ -950,7 +1124,7 @@ impl App {
                     t.doc = b;
                     t.rev += 1;
                     self.cv.drag = None;
-                } else if !self.cv.pen.is_empty() { self.finish_pen(false) } else if self.cv.edit_text.is_none() {
+                } else if !self.cv.pen.is_empty() { self.finish_pen(false) } else if self.cv.edit_text.is_none() && !self.graph_none() {
                     let t = self.tab();
                     if t.nsel.is_empty() { t.sel.clear() } else { t.nsel.clear() }
                 }
@@ -1108,6 +1282,13 @@ impl App {
         if let (Some((id, _)), Tool::Select, true) = (self.chart_part.take(), self.tool, self.t().sel.len() == 1) { self.pick_part(id, q, 4. / v.z); }
         match self.tool {
             Tool::Select => {
+                if let Some(id) = self.ghost_at(v, sp) {
+                    let t = self.tab();
+                    if m.shift { if t.sel.contains(&id) { t.sel.retain(|i| *i != id) } else { t.sel.push(id) } } else if !t.sel.contains(&id) { t.sel = vec![id] }
+                    self.pn.item = None;
+                    self.collect_snaps();
+                    return self.begin(Drag::Move(q), tr("ui.move"));
+                }
                 match self.handle_at(v, sp) {
                     Some(8) => {
                         let (f, r, _) = self.frame().unwrap();
@@ -1160,6 +1341,7 @@ impl App {
                 let near = self.end_at(v, sp);
                 if self.cv.pen.is_empty() {
                     if let Some((id, i, n)) = near.and_then(|(id, k)| self.nodes_to(id, k).map(|(i, n)| (id, i, n))) {
+                        self.cv.pen_mark();
                         self.cv.cont = Some((id, i, n.len()));
                         self.cv.pen = n;
                         self.tab().sel = vec![id];
@@ -1173,9 +1355,11 @@ impl App {
                 if let Some((id, i, mut n)) = near.and_then(|(id, k)| self.nodes_to(id, k).map(|(i, n)| (id, i, n))).filter(|o| self.cv.cont.is_none_or(|c| (c.0, c.1) != (o.0, o.1))) {
                     let mut s = SubPath { nodes: std::mem::take(&mut n), closed: false };
                     ops::reverse_sub(&mut s);
+                    let log = self.cv.pen_log();
                     self.cv.pen.extend(s.nodes);
-                    return self.end_pen(false, Some((id, i)));
+                    return self.end_pen_as(false, Some((id, i)), log);
                 }
+                self.cv.pen_mark();
                 self.cv.pen.push(PNode::corner(q));
                 self.cv.drag = Some((Drag::PenH, String::new()));
             }
@@ -1898,6 +2082,14 @@ impl App {
                     let ids = self.node_targets();
                     let t = self.tab();
                     if !m.shift { t.nsel.clear() }
+                    if small {
+                        // un clic dentro una zona della rete la sceglie: il pannello Colore cambia solo quella
+                        let one = if let [id] = ids[..] { Some(id) } else { None };
+                        let hit = one.and_then(|id| if let Kind::Net(n) = &t.doc.node(id)?.kind { n.face_at(t.doc.world(id).inverse() * q).map(|k| (id, k)) } else { None });
+                        self.face = hit;
+                        if hit.is_some() { self.slot = Slot::Fill; self.pn.item = None; return }
+                    }
+                    let t = self.tab();
                     if small { if t.nsel.is_empty() && ops::hit(&t.doc, q, 5. / v.z, true).is_none() { t.sel.clear() } return }
                     for id in ids {
                         let w = t.doc.world(id);
@@ -2110,7 +2302,7 @@ impl App {
                 self.finish_pen(false)
             }
             Tool::Select => {
-                let Some(id) = ops::hit(&self.t().doc, q, 5. / v.z, true) else { return };
+                let Some(id) = self.ghost_at(v, v.s(q)).or_else(|| ops::hit(&self.t().doc, q, 5. / v.z, true)) else { return };
                 let k = self.t().doc.node(id).map(|n| n.kind.clone());
                 self.tab().sel = vec![id];
                 match k {
@@ -2139,6 +2331,15 @@ impl App {
             Tool::Node => for id in self.node_targets() {
                 let l = self.local(id, q);
                 let k = 7. / v.z / self.t().doc.world(id).determinant().abs().sqrt();
+                if let Some(Kind::Net(n)) = self.t().doc.node(id).map(|n| &n.kind) {
+                    if n.verts.iter().any(|p| (*p - l).hypot() < k) { return }
+                    let Some((e, t, _)) = n.nearest_edge(l).filter(|x| x.2 < k) else { continue };
+                    self.cv.drag = None;
+                    let v = self.change(tr("ui.add_node"), |d| { let mut v = 0; d.edit(id, |x| if let Kind::Net(n) = &mut x.kind { v = n.add_vert(e, t) }); v });
+                    self.face = None;
+                    self.tab().nsel = vec![(id, v)];
+                    return;
+                }
                 let Some(Kind::Path(s)) = self.t().doc.node(id).map(|n| n.kind.clone()) else { continue };
                 if s.iter().flat_map(|s| &s.nodes).any(|n| (n.p - l).hypot() < k) { return }
                 for (a, p) in s.iter().enumerate() {
@@ -2220,6 +2421,17 @@ impl App {
                 }
             }
         }
+        if let Some(l) = &self.cv.light {
+            // arancione: il blu si confonderebbe con la selezione
+            let c = Color32::from_rgb(255, 120, 0);
+            for b in &l.shapes {
+                line(p, v, b, Line::new(8_f32, Color32::WHITE));
+                line(p, v, b, Line::new(4_f32, c));
+            }
+            if let Some(q) = l.point {
+                p.circle(v.s(q), 8., Color32::WHITE, Line::new(3_f32, c));
+            }
+        }
         if let Some((text, ids)) = self.preview_info() {
             for id in ids.iter().take(500) {
                 if let Some(b) = ops::doc_path(doc, *id).filter(|b| b.elements().len() < 4000) {
@@ -2243,6 +2455,12 @@ impl App {
             }
             label(p, r.left_bottom() + vec2(14., -30.), self.deco_message());
             if self.cv.deco.busy() { return }
+        }
+        for (id, q) in &self.cv.ghosts.1 {
+            let on = t.sel.contains(id);
+            let b = egui::Rect::from_center_size(v.s(*q), vec2(28., 28.));
+            p.rect(b, 6., Color32::from_gray(48), Line::new(if on { 2. } else { 1_f32 }, if on { ACC } else { Color32::from_gray(150) }), StrokeKind::Middle);
+            icons::draw(p, b.shrink(5.), icons::DIAGRAM, Color32::from_gray(235));
         }
         for id in ops::tops(doc, &t.sel) {
             if let Some(b) = ops::doc_path(doc, id).filter(|b| b.elements().len() < 4000) {
@@ -2485,6 +2703,11 @@ impl App {
                     }
                 }
                 Kind::Net(net) => {
+                    if let Some(f) = self.face.filter(|f| f.0 == n.id).and_then(|f| net.faces.get(f.1)) {
+                        let b = w * net.face_path(f);
+                        line(p, v, &b, Line::new(6_f32, Color32::WHITE));
+                        line(p, v, &b, Line::new(3_f32, ACC));
+                    }
                     line(p, v, &(w * net.edges_path()), Line::new(1.2_f32, ACC));
                     for e in &net.edges { if on(e.a) { hnd(net.verts[e.a], e.ha) } if on(e.b) { hnd(net.verts[e.b], e.hb) } }
                     net.verts.iter().enumerate().for_each(|(k, q)| square(p, v.s(w * *q), 3.5, on(k)));
@@ -2564,14 +2787,79 @@ mod tests {
     }
 }
 
-/// Il punto più vicino a `q` su una retta per `a` inclinata di 0, 30, 45, 60, 90° e così via.
+#[cfg(test)]
+mod pen_tests {
+    use super::*;
+    fn click(c: &mut Canvas, x: f64) {
+        c.pen_mark();
+        c.pen.push(PNode::corner(Point::new(x, 0.)));
+    }
+    fn xs(c: &Canvas) -> Vec<f64> { c.pen.iter().map(|n| n.p.x).collect() }
+    #[test]
+    fn undo_removes_one_point_at_a_time() {
+        let mut c = Canvas::default();
+        assert!(!c.pen_step(false, 1) && !c.pen_step(true, 1));
+        for x in [1., 2., 3.] { click(&mut c, x) }
+        assert!(c.pen_step(false, 1));
+        assert_eq!(xs(&c), [1., 2.]);
+        assert!(c.pen_step(true, 1));
+        assert_eq!(xs(&c), [1., 2., 3.]);
+        // niente da ripetere, ma il documento non si tocca a metà tracciato
+        assert!(c.pen_step(true, 1));
+        assert_eq!(xs(&c), [1., 2., 3.]);
+        for _ in 0..3 { assert!(c.pen_step(false, 1)) }
+        assert!(xs(&c).is_empty() && !c.pen_step(false, 1));
+        // anche il primo punto torna, se nel frattempo il documento non è cambiato
+        assert!(!c.pen_can(true, 2) && !c.pen_step(true, 2));
+        assert!(c.pen_step(true, 1));
+        assert_eq!(xs(&c), [1.]);
+        // un punto nuovo cancella quelli annullati
+        click(&mut c, 9.);
+        assert!(!c.pen_can(true, 1));
+        assert_eq!(xs(&c), [1., 9.]);
+    }
+    #[test]
+    fn a_finished_path_reopens_at_any_point() {
+        let mut c = Canvas::default();
+        for x in [1., 2., 3., 4.] { click(&mut c, x) }
+        let l = c.pen_log();
+        assert_eq!(l.steps.len(), 5);
+        c.pen_clear();
+        c.pen_load(&l, 2, 7);
+        assert_eq!((xs(&c), c.pen_steps(7)), (vec![1., 2.], (2, 2)));
+        assert!(c.pen_same(Some(&l)));
+        for j in 0..=4 { assert_eq!(c.pen_nodes(j).unwrap().len(), j) }
+        assert!(c.pen_nodes(5).is_none());
+        assert!(c.pen_step(true, 7) && c.pen_step(true, 7) && c.pen_same(Some(&l)));
+        assert_eq!(xs(&c), [1., 2., 3., 4.]);
+        // un punto nuovo ne fa un altro tracciato
+        click(&mut c, 9.);
+        assert!(!c.pen_same(Some(&l)));
+        // il doppio clic finale non lascia un punto in più
+        c.pen.pop();
+        assert_eq!(c.pen_log().steps.len(), 5);
+    }
+    #[test]
+    fn undo_while_dragging_a_handle_and_continuing_a_path() {
+        let mut c = Canvas::default();
+        // si prolunga un tracciato di due nodi
+        c.pen_mark();
+        (c.pen, c.cont) = (vec![PNode::corner(Point::new(1., 0.)), PNode::corner(Point::new(2., 0.))], Some((7, 0, 2)));
+        c.pen.last_mut().unwrap().hout = Point::new(2., 5.);
+        click(&mut c, 3.);
+        c.drag = Some((Drag::PenH, String::new()));
+        assert!(c.pen_step(false, 1) && c.drag.is_none());
+        assert_eq!((xs(&c), c.cont, c.pen[1].hout.y), (vec![1., 2.], Some((7, 0, 2)), 5.));
+        assert!(c.pen_step(false, 1));
+        assert!(c.pen.is_empty() && c.cont.is_none());
+    }
+}
+
+/// Il punto più vicino a `q` su una retta per `a` inclinata di un multiplo di 15°.
 fn lock_angle(a: Point, q: Point) -> Point {
     let d = q - a;
     if d.hypot() < 1e-12 { return q }
-    let g = d.angle().to_degrees();
-    let near = |s: f64| (g / s).round() * s;
-    let (x, y) = (near(30.), near(45.));
-    let g = if (g - x).abs() <= (g - y).abs() { x } else { y };
+    let g = (d.angle().to_degrees() / 15.).round() * 15.;
     let (s, c) = g.to_radians().sin_cos();
     // seno e coseno esatti: una linea orizzontale deve essere orizzontale davvero
     let u = Vec2::new(if c.abs() < 1e-12 { 0. } else { c }, if s.abs() < 1e-12 { 0. } else { s });
@@ -2581,9 +2869,9 @@ fn lock_angle(a: Point, q: Point) -> Point {
 mod lock_tests {
     use super::*;
     #[test]
-    fn common_angles_only() {
+    fn steps_of_fifteen_degrees() {
         let a = Point::new(10., 20.);
-        let all: Vec<i32> = (0..360).filter(|g| g % 30 == 0 || g % 45 == 0).collect();
+        let all: Vec<i32> = (0..360).step_by(15).collect();
         for i in 0..3600 {
             let g = i as f64 / 10.;
             let q = lock_angle(a, a + Vec2::from_angle(g.to_radians()) * 100.);
