@@ -8,6 +8,19 @@ https://github.com/user-attachments/assets/9efa055c-131b-4a06-b125-8eddacdf6d23
 
 > **Alpha, version 0.1.** Keep a copy of your originals: `Ctrl+S` overwrites the open file.
 
+## What makes it different
+
+1. **You draw roughly, it tidies up.** Sketch a wobbly hexagon with some holes, click it, and the hexagon becomes regular while every hole becomes a real circle. You choose what it may fix, and you see the result before you click.
+2. **Neighboring shapes share the same edge.** Move the border between two colors and both sides follow, so no gaps appear.
+3. **You decide who goes on top at each crossing.** Two ribbons can weave over and under each other without cutting anything.
+4. **Your drawing remembers its versions.** Try an idea in a separate branch, compare the two, then merge them. It is all saved inside the SVG file.
+
+There is much more under [Features](#features): native CMYK and spot colors, diffusion curves, rich text, charts linked to a spreadsheet, and a right-click menu that previews each command on your drawing.
+
+**About AI:** it wrote most of the code. The ideas, the design choices and the hands-on testing on Windows are by its human author. More under [How it was made](#how-it-was-made).
+
+**You can help:** if you have a Mac, tell us if it runs. [Other ways to help](#contributing).
+
 - [Download](#download)
 - [Build it yourself](#build-it-yourself)
 - [Features](#features)
@@ -16,11 +29,13 @@ https://github.com/user-attachments/assets/9efa055c-131b-4a06-b125-8eddacdf6d23
 - [Files and compatibility](#files-and-compatibility)
 - [Known limits](#known-limits)
 - [Translations](#translations)
+- [Contributing](#contributing)
 - [Development](#development)
+- [How it was made](#how-it-was-made)
 
 ## Download
 
-Get the latest version from the [Releases page](https://github.com/vezeria/vezeria/releases). The files are not signed yet, so
+Get the latest version from the [Releases page](https://github.com/vezeria/vezeria/releases) or from [www.vezeria.com](https://www.vezeria.com). It is about 8 MB on Windows and macOS, 10 MB on Linux. The files are not signed yet, so
 Windows and macOS warn that the developer is unknown.
 
 - **Windows:** extract the zip, open `vezeria.exe`, choose *More info*, then *Run anyway*.
@@ -187,7 +202,7 @@ The importer was tested on 1,536 real files (flags, coats of arms, chess pieces 
 broke an edit. One malformed file was rejected, and 1,484 matched the drawing made by [resvg](https://github.com/linebender/resvg)
 with less than 1% of pixels differing. On resvg's own test suite, which is much harsher, 1,357 files out of 1,949 match.
 Version 0.1.3 was also compared with Chrome on 4,079 other files (clip art, emoji, logos, icons, charts and diagrams): no crashes,
-and two files with invalid or inconsistent XML were rejected.
+3,898 matched with less than 1% of pixels differing, and two files with invalid or inconsistent XML were rejected.
 
 ## Known limits
 
@@ -218,6 +233,18 @@ All text lives in `lang/`, one JSON file per language. To add a language:
 
 `cargo test i18n` reports missing or extra entries, wrong placeholders, unknown keys and text written directly in the code.
 The interface fonts cover Latin, Greek and Cyrillic. A translation into Chinese, Japanese, Korean or Arabic would need an extra interface font.
+
+## Contributing
+
+You do not need to be a programmer. The most useful things right now:
+
+- **Try it on a Mac.** The macOS files are built automatically, but nobody has confirmed that they run.
+- **Draw something real** and [tell us](https://github.com/vezeria/vezeria/issues/new/choose) what slowed you down.
+- **Send an SVG that opens wrong.** It is the quickest way to improve the importer.
+- **Translate the interface:** it is one file, see [Translations](#translations).
+- **Review the code.** Most of it was written by AI, so careful human eyes are welcome.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to send changes.
 
 ## Development
 
@@ -279,7 +306,9 @@ Then also check the minimum Rust version given above and in `Cargo.toml`.
 
 ## How it was made
 
-Vezeria was made possible with the help of AI, which wrote most of the code. The ideas, the design choices and the hands-on testing on Windows are by its human author. It has automated tests, and its importer was checked against real SVG files. If something breaks, please open an issue.
+Vezeria was made possible with the help of AI, which wrote most of the code. The ideas, the design choices and the hands-on testing on Windows are by its human author.
+
+It has more than 130 automated tests, which run at every change. It was also checked on more than 5,000 SVG files from around the web, compared with six other SVG engines (Chrome, Firefox, WebKit, resvg, librsvg and Inkscape), and the print plates were checked with Ghostscript. The numbers, including what does not match, are under [Files and compatibility](#files-and-compatibility). If something breaks, please open an issue.
 
 ## License
 
