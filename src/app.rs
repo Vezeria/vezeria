@@ -932,6 +932,7 @@ impl App {
                 let mut auto = crate::update::automatic();
                 if ui.checkbox(&mut auto, tr("ui.update_auto")).on_hover_text(tr("ui.update_auto_hint")).changed() { crate::update::set_automatic(auto) }
                 ui.separator();
+                if it(ui, tr("ui.website"), "") { ui.ctx().open_url(egui::OpenUrl::new_tab(crate::update::home())) }
                 if it(ui, tr("ui.about_vezeria"), "") { self.about = true }
             });
             use crate::update::Job;
@@ -1276,6 +1277,7 @@ impl App {
             let x = modal(ctx, "info", "Vezeria", 380., |ui| {
                 ui.label(trf("ui.version_n", &[env!("CARGO_PKG_VERSION").to_string()]));
                 ui.label(tr("ui.free_svg_editor_written_in_rust_mit"));
+                ui.hyperlink_to(tr("ui.website_address"), crate::update::home());
                 if let Some(g) = self.gpu.lock().unwrap().as_ref() { ui.label(trf("ui.rendering", &[g.info.to_string()])); }
             });
             if x { self.about = false }

@@ -240,7 +240,7 @@ pub fn doc() -> Doc {
     d.layers.insert(0, l.into());
     // questi due passano dagli strumenti veri
     let _ = crate::ops::along_line(&mut d, &along, true);
-    let (g, _) = crate::decorate::decorate(&mut d, &[deco.0], &[deco.1, deco.2], &crate::decorate::Opts { density: 56., color: 35., turn: 25., seed: 4 });
+    let (g, _) = crate::decorate::decorate(&mut d, &[deco.0], &[deco.1, deco.2], &crate::decorate::Opts { density: 56., color: 35., turn: 25., seed: 4, natural: false });
     crate::ops::group(&mut d, &[&[deco.0][..], &g].concat(), false);
     crate::ops::settle(&mut d, &[]);
     d

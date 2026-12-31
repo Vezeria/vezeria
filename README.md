@@ -87,7 +87,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Boolean operations:** union, difference, intersection, exclusion, divide, trim, plus a shape builder, a knife and a vector eraser. Right-click a shape to unite it with everything on top of it, or to punch it with all of it, in one click.
 - **Corner radius:** on any path, star, pie slice or text, for all corners or only convex or concave ones. Set it to 0 to get the original back.
 - **Path commands:** simplify, smooth, reverse, combine, break apart, convert to path, expand appearance.
-- **Shared-edge networks:** neighboring regions share one edge, so moving it leaves no gaps. Connect two nodes to split a region, merge nodes into one, delete a node to reconnect its neighbors, and give each region its own color.
+- **Shared-edge networks:** neighboring regions share one edge, so moving it leaves no gaps. Connect two nodes to split a region, merge nodes into one, delete a node to reconnect its neighbors, and give each region its own color. Union, difference, intersection, exclusion, divide, trim, the shape builder, the knife and the eraser work on networks too: the result is still a network, with its colors and shared edges.
 
 ### Color and appearance
 
@@ -119,7 +119,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Right-click menu with live preview:** hover over a command to see its result, click to apply it.
 - **Align and distribute,** including optical alignment, which estimates visual weight.
 - **Along a line:** spaces objects evenly along a path, and can turn each one to follow it.
-- **Decorate:** fills shapes with copies of other objects, with adjustable density and random color and rotation.
+- **Decorate:** fills shapes with copies of other objects, on a regular grid or scattered as if placed by hand, with adjustable density and random color and rotation.
 - **Snapping:** points, edges, bounds, guides and grid, each one optional.
 - **Tidy shapes:** click a shape that is almost right and it becomes right. Checkboxes decide what to correct: nodes the drawing can do without, hand-drawn circles, rectangles and polygons, sides almost horizontal or vertical, sides almost parallel, points that almost touch other shapes. Each outline of a shape, holes included, is corrected on its own. The result shows before you click.
 - **Many layers at once:** in the Layers panel, `Ctrl`+click adds one row and `Shift`+click takes everything up to it, as with files. Drag one of them and they all move, in the same order. Each row has a thumbnail of its contents alone, and pointing at a row lights up its object on the canvas.

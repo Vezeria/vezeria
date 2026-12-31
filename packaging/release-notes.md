@@ -1,23 +1,13 @@
 **This is an alpha.** Keep a copy of your originals: `Ctrl+S` overwrites the open file.
 
-## New in 0.1.3
+## New in 0.1.4
 
-**Make flush is now Tidy shapes** (`R`). Click a shape that is almost right, and it corrects what you ticked:
-
-- **Extra nodes:** removes the ones the drawing can do without, one at a time. The drawing stays the same.
-- **Regular shapes:** a circle, ellipse, rectangle, polygon or line drawn by hand becomes exact.
-- **Horizontal and vertical**, and **Parallel:** sides that are off by a few degrees are straightened.
-- **Align to surroundings:** what Make flush did.
-
-Each outline is corrected on its own: in a slice of cheese, the outside and every hole. Zigzag and wavy edges are kept. The result shows on the canvas before you click.
-
-**Layers panel:** `Ctrl`+click adds one row, `Shift`+click takes everything up to it, as with files. The chosen rows now move together when you drag one, and whole layers can be chosen together too. Each row has a thumbnail of its contents alone, and pointing at it lights up the object on the canvas.
-
-More SVG files open the way they should:
-
-- **Gradients with an off-center light:** radial gradients keep their focal point (`fx`, `fy`), so highlights on buttons, faces and spheres stay in place. You can also move it yourself: *Light point* in the Gradient panel. It is kept in SVG and PDF.
-- **Modern colors:** `light-dark()`, `oklch()`, `oklab()`, `lab()`, `lch()`, `hwb()` and `color(display-p3 …)` are read. A color Vezeria does not know no longer turns the shape black: the one written before it is used, as browsers do. Recent draw.io diagrams need this.
-- **Dashed rounded rectangles:** the dashes start where the SVG standard says.
+- **Boolean operations on shared-edge networks:** union, difference, intersection, exclusion, divide, trim, *unite* and *punch with everything on top*, the shape builder, the knife and the eraser now work on networks. The result is still a network: regions keep their colors, and neighbors keep sharing one edge.
+- **More exact networks:** teardrops made of one node, curves that cross themselves and regions touching at a single point were sometimes divided wrongly.
+- **Decorate, new *Scattered* mode:** decorations follow the shape, keep away from the edge and alternate, as if placed by hand. It was tuned on 30 drawings that a person rearranged by hand. The dice gives another arrangement; *Regular* still gives the grid.
+- **Help menu:** a link to [www.vezeria.com](https://www.vezeria.com), also in *About Vezeria*.
+- **Layers panel:** light objects with a shadow, such as white text, now show on a dark background in their thumbnail.
+- **Bleed:** the page name no longer sits on the bleed line.
 
 Coming from 0.1.0? Download it by hand this time: that version cannot update itself.
 

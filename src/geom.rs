@@ -1173,7 +1173,7 @@ pub fn seg(s: &SubPath, i: usize) -> CubicBez {
 }
 
 // ---------- Mappa planare ----------
-fn cubic(s: PathSeg) -> CubicBez {
+pub fn cubic(s: PathSeg) -> CubicBez {
     match s {
         PathSeg::Line(l) => CubicBez::new(l.p0, l.p0.lerp(l.p1, 1. / 3.), l.p0.lerp(l.p1, 2. / 3.), l.p1),
         PathSeg::Quad(q) => q.raise(),
@@ -1190,8 +1190,12 @@ fn isect(a: &CubicBez, b: &CubicBez, ta: (f64, f64), tb: (f64, f64), eps: f64, d
     }
     let flat = |c: &CubicBez| {
         let v = c.p3 - c.p0;
-        let l = v.hypot().max(1e-12);
-        (v.cross(c.p1 - c.p0) / l).abs().max((v.cross(c.p2 - c.p0) / l).abs()) < eps * 0.2
+        let l = v.hypot();
+        // una curva che torna dove è partita non è un punto, se le maniglie sono lontane
+        if l < eps * 0.2 { return (c.p1 - c.p0).hypot().max((c.p2 - c.p0).hypot()) < eps * 0.2 }
+        // piatta e senza ripiegarsi: le maniglie stanno fra i due estremi
+        let (h, k) = (v.dot(c.p1 - c.p0) / l, v.dot(c.p2 - c.p0) / l);
+        (v.cross(c.p1 - c.p0) / l).abs().max((v.cross(c.p2 - c.p0) / l).abs()) < eps * 0.2 && h > -eps * 0.2 && k < l + eps * 0.2 && h < k + eps * 0.2
     };
     let (fa, fb) = (flat(a), flat(b));
     if (fa && fb) || d > 26 {
@@ -1200,7 +1204,27 @@ fn isect(a: &CubicBez, b: &CubicBez, ta: (f64, f64), tb: (f64, f64), eps: f64, d
         if den.abs() > 1e-9 * u.hypot() * v.hypot() {
             let (s, t) = (w.cross(v) / den, w.cross(u) / den);
             if (-1e-6..=1.000001).contains(&s) && (-1e-6..=1.000001).contains(&t) {
-                out.push((ta.0 + (ta.1 - ta.0) * s, tb.0 + (tb.1 - tb.0) * t));
+                // lungo la corda il parametro non avanza in modo uniforme: si raffina sulle curve vere
+                let (mut s, mut t) = (s.clamp(0., 1.), t.clamp(0., 1.));
+                let (da, db) = (a.deriv(), b.deriv());
+                for _ in 0..12 {
+                    let e = b.eval(t) - a.eval(s);
+                    let (x, y) = (da.eval(s).to_vec2(), db.eval(t).to_vec2());
+                    let k = x.cross(y);
+                    // maniglie corte: vicino agli estremi la velocità è zero, ci si sposta comunque un poco
+                    if k.abs() < 1e-12 * (1. + x.hypot() * y.hypot()) { (s, t) = (s * 0.98 + 0.01, t * 0.98 + 0.01); continue }
+                    (s, t) = ((s + e.cross(y) / k).clamp(0., 1.), (t + e.cross(x) / k).clamp(0., 1.));
+                    if e.hypot() < eps * 1e-6 { break }
+                }
+                // se non è arrivato, si cerca il punto della seconda curva più vicino alla prima, e viceversa
+                let mut far = (a.eval(s) - b.eval(t)).hypot();
+                if far > eps * 0.5 {
+                    let q = a.p0.lerp(a.p3, w.cross(v) / den);
+                    let (x, y) = (nearest_t(a, q).0, nearest_t(b, q).0);
+                    let d = (a.eval(x) - b.eval(y)).hypot();
+                    if d < far { (s, t, far) = (x, y, d) }
+                }
+                if far < eps * 4. { out.push((ta.0 + (ta.1 - ta.0) * s, tb.0 + (tb.1 - tb.0) * t)) }
             }
         }
         return;
@@ -1225,59 +1249,7 @@ pub fn build_network(shapes: &[(BezPath, Option<Paint>)]) -> Network {
     let bb = shapes.iter().map(|s| path_bbox(&s.0)).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
     let eps = (bb.width().max(bb.height()) * 1e-4).max(1e-4);
     let curves: Vec<CubicBez> = shapes.iter().flat_map(|s| s.0.segments().map(cubic)).filter(|c| (c.p3 - c.p0).hypot() > eps || cbox(c).area() > eps).collect();
-    let mut cuts: Vec<Vec<f64>> = vec![vec![0., 1.]; curves.len()];
-    for i in 0..curves.len() {
-        for j in 0..curves.len() {
-            if i == j {
-                continue;
-            }
-            if j > i {
-                let mut o = vec![];
-                isect(&curves[i], &curves[j], (0., 1.), (0., 1.), eps, 0, &mut o);
-                for (a, b) in o {
-                    cuts[i].push(a);
-                    cuts[j].push(b);
-                }
-            }
-            if cbox(&curves[i]).inflate(eps * 2., eps * 2.).contains(curves[j].p0) {
-                let (t, d) = nearest_t(&curves[i], curves[j].p0);
-                if d < eps * 2. {
-                    cuts[i].push(t);
-                }
-            }
-        }
-    }
-    let mut net = Network::default();
-    let vert = |p: Point, v: &mut Vec<Point>| match v.iter().position(|q| (*q - p).hypot() < eps * 4.) {
-        Some(i) => i,
-        None => {
-            v.push(p);
-            v.len() - 1
-        }
-    };
-    let mut mids: Vec<Point> = vec![];
-    for (c, mut t) in curves.iter().zip(cuts) {
-        t.iter_mut().for_each(|t| *t = t.clamp(0., 1.));
-        t.sort_by(f64::total_cmp);
-        let mut prev = 0.;
-        for &x in &t[1..] {
-            if x - prev < 1e-9 || ((c.eval(x) - c.eval(prev)).hypot() < eps * 4. && x < 1. && x - prev < 0.01) {
-                continue;
-            }
-            let s = c.subsegment(prev..x);
-            prev = x;
-            let (a, b) = (vert(s.p0, &mut net.verts), vert(s.p3, &mut net.verts));
-            let m = s.eval(0.5);
-            if a == b && cbox(&s).width().max(cbox(&s).height()) < eps * 8. {
-                continue;
-            }
-            let dup = net.edges.iter().zip(&mids).any(|(e, q)| ((e.a == a && e.b == b) || (e.a == b && e.b == a)) && (*q - m).hypot() < eps * 8.);
-            if !dup {
-                net.edges.push(NetEdge { a, b, ha: s.p1 + (net.verts[a] - s.p0), hb: s.p2 + (net.verts[b] - s.p3) });
-                mids.push(m);
-            }
-        }
-    }
+    let mut net = arrange(&curves, eps).0;
     let mut faces = net_faces(&net, eps);
     let shp: Vec<Poly> = shapes.iter().map(|s| to_poly(&s.0, false)).collect();
     for f in &mut faces {
@@ -1287,6 +1259,114 @@ pub fn build_network(shapes: &[(BezPath, Option<Paint>)]) -> Network {
     }
     net.faces = faces;
     net
+}
+/// Qui le due curve non si incrociano: corrono una sull'altra, da tutte e due le parti. Dividerle a ogni sfioramento
+/// riempirebbe il bordo di nodi; bastano i punti in cui una delle due comincia o finisce.
+fn along(a: &CubicBez, s: f64, b: &CubicBez, t: f64, eps: f64) -> bool {
+    let p = a.eval(s);
+    let (u, v) = (a.deriv().eval(s).to_vec2(), b.deriv().eval(t).to_vec2());
+    let same = if u.dot(v) < 0. { -1. } else { 1. };
+    // il punto di una curva a una certa distanza da qui, o il suo estremo
+    let step = |c: &CubicBez, t: f64, up: f64| {
+        let end = if up > 0. { 1. } else { 0. };
+        if (c.eval(end) - p).hypot() <= eps * 400. && (c.eval((t + end) / 2.) - p).hypot() <= eps * 400. { return c.eval(end) }
+        let (mut lo, mut hi) = (t, end);
+        for _ in 0..24 { let m = (lo + hi) / 2.; if (c.eval(m) - p).hypot() < eps * 400. { lo = m } else { hi = m } }
+        c.eval(lo)
+    };
+    let mut long = false;
+    let over = [-1., 1.].into_iter().all(|k| {
+        let (x, y) = (step(a, s, k), step(b, t, k * same));
+        let near = nearest_t(b, x).1 < eps * 2. || nearest_t(a, y).1 < eps * 2.;
+        long |= near && (x - p).hypot().min((y - p).hypot()) > eps * 8.;
+        near
+    });
+    over && long
+}
+/// Dove una curva passa due volte per lo stesso punto, facendo un cappio.
+fn own_cross(c: &CubicBez) -> Option<(f64, f64)> {
+    let (p0, p1, p2, p3) = (c.p0.to_vec2(), c.p1.to_vec2(), c.p2.to_vec2(), c.p3.to_vec2());
+    let (a, b, c) = (p3 - p0 + (p1 - p2) * 3., (p0 - p1 * 2. + p2) * 3., (p1 - p0) * 3.);
+    // B(t) = B(u) si riduce a due equazioni nella somma e nel prodotto dei due parametri
+    let k = b.cross(a);
+    if k.abs() < 1e-12 * (1. + a.hypot2()) { return None }
+    let s = -c.cross(a) / k;
+    let p = s * s + (b.dot(a) * s + c.dot(a)) / a.hypot2();
+    let d = s * s - 4. * p;
+    if d <= 1e-9 { return None }
+    let (t, u) = ((s - d.sqrt()) / 2., (s + d.sqrt()) / 2.);
+    (t > -1e-9 && u < 1. + 1e-9).then_some((t.clamp(0., 1.), u.clamp(0., 1.)))
+}
+/// Divide le curve dove si incrociano e fonde i tratti sovrapposti. Di ogni bordo dice da quale curva viene e quale tratto ne è.
+pub fn arrange(curves: &[CubicBez], eps: f64) -> (Network, Vec<(usize, f64, f64)>) {
+    let mut from = vec![];
+    let mut net = Network::default();
+    let vert = |p: Point, v: &mut Vec<Point>| match v.iter().position(|q| (*q - p).hypot() < eps * 4.) {
+        Some(i) => i,
+        None => {
+            v.push(p);
+            v.len() - 1
+        }
+    };
+    // ogni taglio ha già il suo nodo: chi si incrocia lì riceve proprio lo stesso, anche se i nodi sono fitti
+    let ends: Vec<(usize, usize)> = curves.iter().map(|c| (vert(c.p0, &mut net.verts), vert(c.p3, &mut net.verts))).collect();
+    let mut cuts: Vec<Vec<(f64, usize)>> = ends.iter().map(|e| vec![(0., e.0), (1., e.1)]).collect();
+    for (c, k) in curves.iter().zip(&mut cuts) { if let Some((a, b)) = own_cross(c) { let v = vert(c.eval(a), &mut net.verts); k.push((a, v)); k.push((b, v)) } }
+    for i in 0..curves.len() {
+        for j in 0..curves.len() {
+            if i == j {
+                continue;
+            }
+            if j > i {
+                let mut o = vec![];
+                isect(&curves[i], &curves[j], (0., 1.), (0., 1.), eps, 0, &mut o);
+                for (a, b) in o {
+                    if along(&curves[i], a, &curves[j], b, eps) { continue }
+                    let v = vert(curves[i].eval(a), &mut net.verts);
+                    cuts[i].push((a, v));
+                    cuts[j].push((b, v));
+                }
+            }
+            for (p, v) in [(curves[j].p0, ends[j].0), (curves[j].p3, ends[j].1)] {
+                if cbox(&curves[i]).inflate(eps * 2., eps * 2.).contains(p) {
+                    let (t, d) = nearest_t(&curves[i], p);
+                    if d < eps * 2. {
+                        cuts[i].push((t, v));
+                    }
+                }
+            }
+        }
+    }
+    let mut mids: Vec<Point> = vec![];
+    for (i, (c, mut t)) in curves.iter().zip(cuts).enumerate() {
+        t.iter_mut().for_each(|t| t.0 = t.0.clamp(0., 1.));
+        t.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut prev, mut a) = (0., ends[i].0);
+        for &(x, b) in &t {
+            if x <= prev { continue }
+            let s = if prev == 0. && x == 1. { *c } else { c.subsegment(prev..x) };
+            if a == b && cbox(&s).width().max(cbox(&s).height()) < eps * 8. {
+                continue;
+            }
+            let at = (i, prev, x);
+            let m = s.eval(0.5);
+            let dup = net.edges.iter().zip(&mids).any(|(e, q)| ((e.a == a && e.b == b) || (e.a == b && e.b == a)) && (*q - m).hypot() < eps * 8.);
+            if !dup {
+                net.edges.push(NetEdge { a, b, ha: s.p1 + (net.verts[a] - s.p0), hb: s.p2 + (net.verts[b] - s.p3) });
+                mids.push(m);
+                from.push(at);
+            }
+            (prev, a) = (x, b);
+        }
+    }
+    // nodi rimasti senza bordi
+    let mut map = vec![usize::MAX; net.verts.len()];
+    net.edges.iter().for_each(|e| (map[e.a], map[e.b]) = (0, 0));
+    let mut v = vec![];
+    for (i, m) in map.iter_mut().enumerate().filter(|m| *m.1 == 0) { *m = v.len(); v.push(net.verts[i]) }
+    net.edges.iter_mut().for_each(|e| (e.a, e.b) = (map[e.a], map[e.b]));
+    net.verts = v;
+    (net, from)
 }
 /// Distanza sotto cui due punti di una rete sono lo stesso.
 pub fn net_eps(v: &[Point]) -> f64 {
@@ -1309,11 +1389,20 @@ pub fn net_faces(net: &Network, eps: f64) -> Vec<NetFace> {
     };
     let org = |h: usize| if h % 2 == 0 { net.edges[h / 2].a } else { net.edges[h / 2].b };
     let mut star: Vec<Vec<(f64, usize)>> = vec![vec![]; net.verts.len()];
-    for h in 0..net.edges.len() * 2 {
-        let c = cub(h);
-        star[org(h)].push(((c.eval(0.03) - c.p0).angle(), h));
+    for h in 0..net.edges.len() * 2 { star[org(h)].push((0., h)) }
+    for s in &mut star {
+        // i bordi si ordinano guardandoli tutti alla stessa distanza dal nodo: due che partono quasi insieme
+        // si distinguono solo così, se uno è lungo e l'altro corto
+        let c: Vec<CubicBez> = s.iter().map(|x| cub(x.1)).collect();
+        let far = |c: &CubicBez, t: f64| (c.eval(t) - c.p0).hypot();
+        let r = c.iter().map(|c| far(c, 0.05).max(far(c, 0.02))).fold(f64::MAX, f64::min);
+        for (x, c) in s.iter_mut().zip(&c) {
+            let (mut lo, mut hi) = (0., 0.05);
+            for _ in 0..30 { let m = (lo + hi) / 2.; if far(c, m) < r { lo = m } else { hi = m } }
+            x.0 = (c.eval(hi) - c.p0).angle();
+        }
+        s.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
-    star.iter_mut().for_each(|s| s.sort_by(|a, b| a.0.total_cmp(&b.0)));
     let next = |h: usize| {
         let tw = h ^ 1;
         let s = &star[org(tw)];
@@ -1338,12 +1427,15 @@ pub fn net_faces(net: &Network, eps: f64) -> Vec<NetFace> {
     inner.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut faces: Vec<NetFace> = inner.into_iter().map(|c| NetFace { cycles: vec![c.1], paint: None }).collect();
     let polys: Vec<Poly> = faces.iter().map(|f| to_poly(&net.face_path(f), true)).collect();
+    // pezzi staccati della rete: il contorno di uno può fare da buco solo a una regione di un altro,
+    // mai a una del suo stesso pezzo che lo tocca in un punto
+    let mut piece: Vec<usize> = (0..net.verts.len()).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize { while p[i] != i { p[i] = p[p[i]]; i = p[i] } i }
+    for e in &net.edges { let (a, b) = (root(&mut piece, e.a), root(&mut piece, e.b)); piece[a] = b }
     for o in outer {
         let p = org(o[0].0 * 2 + o[0].1 as usize);
-        let own: Vec<usize> = o.iter().map(|e| e.0).collect();
-        if let Some(i) = (0..faces.len()).find(|&i| {
-            poly_contains(&polys[i], net.verts[p]) && !faces[i].cycles[0].iter().any(|e| own.contains(&e.0))
-        }) {
+        let mine = root(&mut piece, p);
+        if let Some(i) = (0..faces.len()).find(|&i| root(&mut piece, net.edges[faces[i].cycles[0][0].0].a) != mine && poly_contains(&polys[i], net.verts[p])) {
             faces[i].cycles.push(o);
         }
     }

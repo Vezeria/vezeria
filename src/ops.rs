@@ -1,4 +1,5 @@
 //! Operazioni sul documento, indipendenti dall'interfaccia.
+use crate::netops::{self, Rule};
 use crate::i18n::tr;
 use crate::constraints;
 use crate::geom::{self, Op};
@@ -194,12 +195,16 @@ fn areas(d: &Doc, sel: &[Id]) -> Result<(Vec<Id>, Vec<geom::Poly>), String> {
     if ids.len() < 2 {
         return Err(tr("ui.select_at_least_two_shapes").into());
     }
-    let p = ids.iter().map(|i| {
-        let eo = d.node(*i).is_some_and(|n| n.style.iter().any(|s| matches!(s.look, Look::Fill { evenodd: true, .. })));
-        geom::to_poly(&doc_path(d, *i).unwrap(), eo)
-    }).collect();
+    let p = ids.iter().map(|i| area_of(d, *i)).collect();
     Ok((ids, p))
 }
+/// Superficie di un oggetto, con la sua regola di riempimento. Di una rete, le regioni colorate.
+pub fn area_of(d: &Doc, id: Id) -> geom::Poly {
+    let eo = d.node(id).is_some_and(|n| n.style.iter().any(|s| matches!(s.look, Look::Fill { evenodd: true, .. })));
+    doc_path(d, id).map(|b| geom::to_poly(&b, eo)).unwrap_or_default()
+}
+/// La prima rete fra questi oggetti.
+fn net_of(d: &Doc, ids: &[Id]) -> Option<usize> { ids.iter().position(|i| netops::is_net(d, *i)) }
 /// Sostituisce le forme con i pezzi dati, ognuno con lo stile della forma indicata.
 fn put_pieces(d: &mut Doc, ids: &[Id], v: Vec<(geom::Poly, usize)>) -> Result<Vec<Id>, String> {
     if v.is_empty() { return Err(tr("ui.the_result_is_empty").into()) }
@@ -212,7 +217,7 @@ fn put_pieces(d: &mut Doc, ids: &[Id], v: Vec<(geom::Poly, usize)>) -> Result<Ve
     let g = replace(d, ids, |_| Some(Node::group(tr("ui.object_group"), ch, false))).ok_or(tr("ui.the_operation_failed"))?;
     Ok(ungroup(d, &[g]))
 }
-fn solid(p: &geom::Poly) -> bool {
+pub fn solid(p: &geom::Poly) -> bool {
     let b = p.iter().flatten().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]);
     let per = (b[2] - b[0]) + (b[3] - b[1]);
     // le schegge larghe quasi zero nascono dagli arrotondamenti
@@ -221,6 +226,7 @@ fn solid(p: &geom::Poly) -> bool {
 /// Taglia le forme lungo tutte le sovrapposizioni: ogni zona diventa un pezzo a sé, col colore che si vedeva.
 pub fn divide(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
     let (ids, p) = areas(d, sel)?;
+    if let Some(k) = net_of(d, &ids) { return netops::combine(d, &ids, k, Rule::Divide).map(|i| vec![i]) }
     let mut out: Vec<(geom::Poly, usize)> = vec![];
     let mut cover: geom::Poly = vec![];
     for (i, s) in p.iter().enumerate() {
@@ -240,6 +246,7 @@ pub fn divide(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
 /// Toglie da ogni forma ciò che è coperto da quelle sopra.
 pub fn trim(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
     let (ids, p) = areas(d, sel)?;
+    if net_of(d, &ids).is_some() { return netops::trim(d, &ids) }
     let mut above: geom::Poly = vec![];
     let mut out = vec![];
     for (i, s) in p.iter().enumerate().rev() {
@@ -340,12 +347,21 @@ pub fn along_line(d: &mut Doc, sel: &[Id], turn: bool) -> Result<Vec<Id>, String
 pub fn subtract_below(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
     let (ids, p) = areas(d, sel)?;
     let n = ids.len() - 1;
+    if netops::is_net(d, ids[n]) { return netops::combine(d, &ids, n, Rule::Cut(n)).map(|i| vec![i]) }
     let q = p[..n].iter().fold(p[n].clone(), |a, b| geom::boolean(&a, b, Op::Difference));
     if !solid(&q) { return Err(tr("ui.the_result_is_empty").into()) }
     put_pieces(d, &ids, vec![(q, n)])
 }
 pub fn boolean(d: &mut Doc, sel: &[Id], op: Op) -> Result<Id, String> {
     let (ids, p) = areas(d, sel)?;
+    // con una rete il risultato è una rete. Una rete che ne buca una figura è invece solo uno stampo
+    match (op, net_of(d, &ids)) {
+        (Op::Difference, Some(0)) => return netops::combine(d, &ids, 0, Rule::Cut(0)),
+        (Op::Union, Some(k)) => return netops::combine(d, &ids, k, Rule::Union),
+        (Op::Intersect, Some(k)) => return netops::combine(d, &ids, k, Rule::Intersect),
+        (Op::Xor, Some(k)) => return netops::combine(d, &ids, k, Rule::Xor),
+        _ => {}
+    }
     let r = p[1..].iter().fold(p[0].clone(), |a, b| geom::boolean(&a, b, op));
     if r.is_empty() {
         return Err(tr("ui.the_result_is_empty").into());
@@ -379,7 +395,7 @@ fn thickness(p: &geom::Poly) -> f64 {
 pub fn with_above(d: &mut Doc, id: Id, op: Op) -> Result<Id, String> {
     let n = d.node(id).ok_or_else(|| tr("ui.select_an_object").to_string())?;
     let open = matches!(&n.kind, Kind::Path(s) if s.iter().all(|s| !s.closed)) && !n.style.iter().any(|s| matches!(s.look, Look::Fill { .. }));
-    if open || n.children().is_some() || matches!(n.kind, Kind::Image(_) | Kind::Net(_)) { return Err(tr("ui.above_needs_shape").into()) }
+    if open || n.children().is_some() || matches!(n.kind, Kind::Image(_)) { return Err(tr("ui.above_needs_shape").into()) }
     let eo = n.style.iter().any(|s| matches!(s.look, Look::Fill { evenodd: true, .. }));
     let base = geom::to_poly(&doc_path(d, id).ok_or_else(|| tr("ui.above_needs_shape").to_string())?, eo);
     if base.is_empty() { return Err(tr("ui.above_needs_shape").into()) }
@@ -418,9 +434,11 @@ pub fn with_above(d: &mut Doc, id: Id, op: Op) -> Result<Id, String> {
         }
     }
     if used.is_empty() { return Err(tr("ui.above_nothing").into()) }
-    let r = geom::boolean(&base, &stamp, op);
-    if r.is_empty() { return Err(tr("ui.the_result_is_empty").into()) }
-    set_doc_path(d, id, &geom::refit(&r));
+    if netops::is_net(d, id) { netops::with_above(d, id, &used, &stamp, op)? } else {
+        let r = geom::boolean(&base, &stamp, op);
+        if r.is_empty() { return Err(tr("ui.the_result_is_empty").into()) }
+        set_doc_path(d, id, &geom::refit(&r));
+    }
     used.iter().for_each(|i| drop(d.remove(*i)));
     Ok(id)
 }
@@ -738,12 +756,15 @@ pub fn settle(d: &mut Doc, drag: &[Id]) -> Vec<String> {
 pub fn shape_build(d: &mut Doc, sel: &[Id], pts: &[Point], erase: bool) -> Option<Vec<Id>> {
     let ids: Vec<Id> = tops(d, sel).into_iter().filter(|i| doc_path(d, *i).is_some()).collect();
     let ps: Vec<geom::Poly> = ids.iter().map(|i| geom::to_poly(&doc_path(d, *i).unwrap(), false)).collect();
+    // di una rete contano le singole regioni
+    let regions: Vec<(Id, geom::Poly, Option<Paint>)> = ids.iter().filter(|i| netops::is_net(d, **i)).flat_map(|i| netops::regions(d, *i).into_iter().map(|r| (*i, r.0, r.1))).collect();
+    let parts: Vec<&geom::Poly> = ids.iter().zip(&ps).filter(|i| !netops::is_net(d, *i.0)).map(|i| i.1).chain(regions.iter().map(|r| &r.1)).collect();
     let mut acc: geom::Poly = vec![];
     for p in pts {
         if geom::poly_contains(&acc, *p) {
             continue;
         }
-        let (i, o): (Vec<_>, Vec<_>) = ps.iter().partition(|q| geom::poly_contains(q, *p));
+        let (i, o): (Vec<_>, Vec<_>) = parts.iter().copied().partition(|q| geom::poly_contains(q, *p));
         let Some(f) = i.first() else { continue };
         let r = i[1..].iter().fold((*f).clone(), |a, b| geom::boolean(&a, b, Op::Intersect));
         let r = o.iter().fold(r, |a, b| geom::boolean(&a, b, Op::Difference));
@@ -753,6 +774,39 @@ pub fn shape_build(d: &mut Doc, sel: &[Id], pts: &[Point], erase: bool) -> Optio
     }
     if acc.is_empty() {
         return None;
+    }
+    let touched = |i: Id| regions.iter().any(|r| r.0 == i && solid(&geom::boolean(&r.1, &acc, Op::Intersect)));
+    let nets: Vec<Id> = ids.iter().copied().filter(|i| netops::is_net(d, *i) && touched(*i)).collect();
+    if let Some(&host) = nets.first() {
+        // la zona presa diventa una regione della rete; agli altri oggetti si toglie. Il colore è quello sotto il primo punto
+        let paint = ids.iter().rev().find_map(|i| {
+            if let Some(r) = regions.iter().find(|r| r.0 == *i && geom::poly_contains(&r.1, pts[0])) { return Some(r.2.clone()) }
+            let (n, p) = d.find(*i).filter(|_| !netops::is_net(d, *i) && geom::poly_contains(&area_of(d, *i), pts[0]))?;
+            Some(world_style(n, p * n.xf).iter().rev().find(|s| s.visible && matches!(s.look, Look::Fill { .. })).map(|s| s.paint().clone()))
+        }).flatten();
+        let before = d.clone();
+        let mut out = vec![];
+        for id in &ids {
+            let others: Vec<Id> = ids.iter().copied().filter(|i| i != id).collect();
+            // si lavora sugli originali: i bordi di uno servono agli altri
+            let mut e = before.clone();
+            if nets.contains(id) {
+                if netops::build(&mut e, *id, &others, &acc, paint.clone(), erase || *id != host).is_err() { d.remove(*id); continue }
+                let k = e.node(*id)?.kind.clone();
+                d.edit(*id, |n| n.kind = k);
+                d.constraints.retain(|c| !c.kind.refs().iter().any(|r| r.node == *id) || e.constraints.iter().any(|x| x.id == c.id));
+                for c in &mut d.constraints { if let Some(x) = e.constraints.iter().find(|x| x.id == c.id && x.kind.refs().iter().any(|r| r.node == *id)) { *c = x.clone() } }
+            } else if !netops::is_net(d, *id) {
+                let p = area_of(&before, *id);
+                if solid(&geom::boolean(&p, &acc, Op::Intersect)) {
+                    let r = geom::boolean(&p, &acc, Op::Difference);
+                    if !solid(&r) { d.remove(*id); continue }
+                    set_doc_path(d, *id, &geom::refit(&r));
+                }
+            }
+            out.push(*id);
+        }
+        return Some(out);
     }
     let top = *ids.iter().zip(&ps).rev().find(|(_, q)| geom::poly_contains(q, pts[0])).map(|x| x.0)?;
     let (tn, tw) = d.find(top).map(|(n, p)| (n.clone(), p * n.xf))?;
@@ -786,7 +840,7 @@ pub fn shape_build(d: &mut Doc, sel: &[Id], pts: &[Point], erase: bool) -> Optio
     }
     Some(out)
 }
-fn set_doc_path(d: &mut Doc, id: Id, b: &BezPath) {
+pub fn set_doc_path(d: &mut Doc, id: Id, b: &BezPath) {
     let inv = d.world(id).inverse();
     d.edit(id, |n| {
         n.kind = Kind::Path(bez_to_subs(&(inv * b.clone())));
@@ -794,18 +848,25 @@ fn set_doc_path(d: &mut Doc, id: Id, b: &BezPath) {
         n.corners = Corners::default();
     });
 }
-/// Gomma vettoriale / coltello: sottrae `cut` (coordinate documento).
-pub fn cut(d: &mut Doc, sel: &[Id], cut: &BezPath, split: bool) -> Vec<Id> {
+/// Gomma vettoriale / coltello: sottrae `cut` (coordinate documento). `line`: la linea del coltello.
+pub fn cut(d: &mut Doc, sel: &[Id], cut: &BezPath, line: Option<(Point, Point)>) -> Vec<Id> {
     let c = geom::to_poly(cut, false);
     let cb = path_bbox(cut);
     let mut out = vec![];
     let ids: Vec<Id> = if sel.is_empty() { d.walk_editable().iter().filter(|(n, _)| n.children().is_none()).map(|n| n.0.id).collect() } else { tops(d, sel) };
     for id in ids {
-        let Some(b) = doc_path(d, id).filter(|b| !b.elements().is_empty() && b.bounding_box().intersect(cb).area() > 0.) else {
+        // di una rete contano anche le linee senza colore ai lati
+        let whole = match d.node(id).map(|n| &n.kind) { Some(Kind::Net(n)) => Some(d.world(id) * n.edges_path()), _ => doc_path(d, id) };
+        let Some(b) = whole.filter(|b| !b.elements().is_empty() && b.bounding_box().intersect(cb).area() > 0.) else {
             out.push(id);
             continue;
         };
-        if d.node(id).is_some_and(|n| n.locked || matches!(n.kind, Kind::Image(_) | Kind::Net(_))) || d.parent(id).is_some_and(|p| d.node(p).is_some_and(|n| n.locked)) {
+        if d.node(id).is_some_and(|n| n.locked || matches!(n.kind, Kind::Image(_))) || d.parent(id).is_some_and(|p| d.node(p).is_some_and(|n| n.locked)) {
+            continue;
+        }
+        if netops::is_net(d, id) {
+            // una rete resta intera: il coltello divide le regioni, che continuano a condividere il bordo
+            match line { Some((a, b)) => { netops::knife(d, id, a, b); out.push(id) } None => if netops::erase(d, id, cut) { out.push(id) } }
             continue;
         }
         let p = geom::to_poly(&b, false);
@@ -820,7 +881,7 @@ pub fn cut(d: &mut Doc, sel: &[Id], cut: &BezPath, split: bool) -> Vec<Id> {
         }
         set_doc_path(d, id, &geom::refit(&r));
         out.push(id);
-        if split {
+        if line.is_some() {
             let parts = geom::components(&r);
             if parts.len() > 1 {
                 for p in &parts[1..] {
@@ -1394,7 +1455,7 @@ mod tests {
         assert_eq!(r.len(), 3);
         let (mut d, a, _) = two();
         let k = kurbo::Rect::new(-5., 9.9, 40., 10.).to_path(0.1);
-        assert_eq!(cut(&mut d, &[a], &k, true).len(), 2);
+        assert_eq!(cut(&mut d, &[a], &k, Some((Point::new(-5., 9.95), Point::new(40., 9.95)))).len(), 2);
     }
     fn open_line(d: &mut Doc, p: &[(f64, f64)]) -> Id {
         let l = d.layers[0].id;
@@ -1671,7 +1732,7 @@ mod stress {
                     11 => align(&mut d, &s, [Al::L, Al::CX, Al::B][rnd(3)], None, true),
                     12 => distribute(&mut d, &s, rnd(2) == 0),
                     13 => drop(shape_build(&mut d, &s, &[p, p + Vec2::new(40., 9.)], rnd(2) == 0)),
-                    14 => drop(cut(&mut d, &s, &kurbo::Circle::new(p, 60.).to_path(0.1), true)),
+                    14 => drop(cut(&mut d, &s, &kurbo::Circle::new(p, 60.).to_path(0.1), Some((p, p + Vec2::new(70., 40.))))),
                     15 => place_in_perspective(&mut d, &s, rnd(2) == 0),
                     16 => transform(&mut d, &s, Affine::rotate_about(0.4, p) * Affine::scale_non_uniform(-1., 0.7)),
                     17 => delete(&mut d, &s[..1]),

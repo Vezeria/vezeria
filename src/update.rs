@@ -56,6 +56,10 @@ fn plain(v: Version) -> String {
 pub fn site() -> &'static str {
     if current() == "it" { "https://www.vezeria.com/it/#download" } else { "https://www.vezeria.com/#download" }
 }
+/// Pagina iniziale del sito, nella lingua del programma.
+pub fn home() -> &'static str {
+    if current() == "it" { "https://www.vezeria.com/it/" } else { "https://www.vezeria.com/" }
+}
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }

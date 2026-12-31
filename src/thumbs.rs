@@ -65,7 +65,9 @@ fn draw(d: &Doc, n: &Arc<Node>, parent: Affine, page: Option<Rect>, size: (u32, 
     let r = Rect::from_center_size(r.center(), (w / k, h / k));
     let pm = raster::render(&c, r, k, None, &Proof::Off)?;
     // luminosità media di ciò che è disegnato
-    let (l, a) = pm.data().chunks_exact(4).fold((0u64, 0u64), |s, p| (s.0 + (p[0] as u64 * 3 + p[1] as u64 * 6 + p[2] as u64) / 10, s.1 + p[3] as u64));
+    // l'ombra e le sfumature dei bordi non contano: un testo bianco con l'ombra resta un testo bianco
+    let top = pm.data().chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+    let (l, a) = pm.data().chunks_exact(4).filter(|p| p[3] as u32 * 10 >= top as u32 * 9).fold((0u64, 0u64), |s, p| (s.0 + (p[0] as u64 * 3 + p[1] as u64 * 6 + p[2] as u64) / 10, s.1 + p[3] as u64));
     Some((egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data()), a > 0 && l * 100 > a * 86))
 }
 impl Thumbs {
@@ -191,6 +193,12 @@ mod tests {
         let (im, dark) = see(&d, i2, page).unwrap();
         // bianco su fondo scuro, solo nella metà destra
         assert!(dark && im[(10, 26)].a() == 0 && im[(60, 26)].a() == 255);
+        // bianco con un'ombra nera: il fondo resta scuro
+        let mut n = rect(100., 100., 200., 12., Color::white());
+        n.shadow = Some(Shadow { dx: 1., dy: 1., blur: 6., color: Color::black(), spread: 0., soft: false });
+        let t = ops::add(&mut d, l, n);
+        assert!(see(&d, t, None).unwrap().1);
+        ops::delete(&mut d, &[t]);
         // nascosto si vede lo stesso; un livello vuoto non dà niente
         d.edit(red, |n| n.visible = false);
         assert!(covered(&see(&d, red, None).unwrap().0) > 2000);

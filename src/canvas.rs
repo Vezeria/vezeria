@@ -1368,7 +1368,8 @@ impl App {
                 self.cv.drag = Some((Drag::PenH, String::new()));
             }
             Tool::Pencil | Tool::Brush | Tool::Eraser | Tool::Build => {
-                if self.tool == Tool::Build && self.t().sel.len() < 2 {
+                // di una rete bastano le sue regioni
+                if self.tool == Tool::Build && self.t().sel.len() < 2 && !self.t().sel.iter().any(|i| crate::netops::is_net(&self.t().doc, *i)) {
                     return self.say(tr("ui.select_two_or_more_overlapping_shapes"));
                 }
                 self.cv.pts = vec![q];
@@ -2136,7 +2137,7 @@ impl App {
                         l.line_to(b);
                         let c = kurbo::stroke(l, &kurbo::Stroke::new(0.02 / v.z.min(1.)).with_caps(kurbo::Cap::Butt), &Default::default(), 0.001);
                         let s = self.t().sel.clone();
-                        let r = self.change(tr("ui.knife"), |d| ops::cut(d, &s, &c, true));
+                        let r = self.change(tr("ui.knife"), |d| ops::cut(d, &s, &c, Some((a, b))));
                         if !s.is_empty() { self.tab().sel = r }
                     }
                     _ => {}
@@ -2161,7 +2162,7 @@ impl App {
                     Tool::Eraser => {
                         let c = geom::kstroke_of(&b, &kurbo::Stroke::new(self.cv.size).with_caps(kurbo::Cap::Round), 0.05);
                         let s = self.t().sel.clone();
-                        let r = self.change(tr("ui.eraser"), |d| ops::cut(d, &s, &c, false));
+                        let r = self.change(tr("ui.eraser"), |d| ops::cut(d, &s, &c, None));
                         if !s.is_empty() { self.tab().sel = r }
                     }
                     Tool::Gradient => {
@@ -2382,7 +2383,8 @@ impl App {
         }
         for (i, b) in doc.boards.iter().enumerate() {
             let q = v.s(b.rect.origin());
-            p.text(q - vec2(0., 5.), Align2::LEFT_BOTTOM, &b.name, FontId::proportional(11.), Color32::from_gray(170));
+            // sopra la linea dell'abbondanza, che altrimenti lo attraversa
+            p.text(q - vec2(0., 5. + (doc.bleed.max(0.) * v.z) as f32), Align2::LEFT_BOTTOM, &b.name, FontId::proportional(11.), Color32::from_gray(170));
             if doc.bleed > 0. {
                 let e = b.rect.inflate(doc.bleed, doc.bleed);
                 let c: Vec<Pos2> = [(e.x0, e.y0), (e.x1, e.y0), (e.x1, e.y1), (e.x0, e.y1), (e.x0, e.y0)].iter().map(|q| v.s(Point::from(*q))).collect();

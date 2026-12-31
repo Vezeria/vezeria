@@ -390,4 +390,19 @@ mod tests {
         n.drop_verts(&[k]);
         assert!((area(&n, 0) - before).abs() < before * 0.01, "{} {before}", area(&n, 0));
     }
+    #[test]
+    fn edges_that_almost_match_stay_simple() {
+        // due regioni disegnate a parte, col bordo in comune uguale o diverso di un centesimo: un bordo solo, nessun nodo in più
+        let p = |s: &str| (kurbo::BezPath::from_svg(s).unwrap(), col(1.));
+        for low in ["M400 280C480 250 560 310 640 280V480H400Z", "M400 280C480.01 250.02 559.98 310.01 640 280V480H400Z", "M640 280C559.98 310.01 480.01 250.02 400 280V480H640Z"] {
+            let n = geom::build_network(&[p("M400 100C480 70 560 130 640 100V280C560 310 480 250 400 280Z"), p(low)]);
+            assert_eq!((n.verts.len(), n.edges.len(), n.faces.len()), (6, 7, 2), "{low}");
+        }
+        // il bordo di uno è più lungo: si divide solo dove finisce l'altro
+        let n = geom::build_network(&[p("M0 0H100V50H0Z"), p("M30 50H70V90H30Z")]);
+        assert_eq!((n.verts.len(), n.edges.len(), n.faces.len()), (8, 9, 2));
+        // un incrocio molto obliquo resta un incrocio
+        let n = geom::build_network(&[p("M0 0H100V50H0Z"), p("M-10 24.5L110 25.5V80H-10Z")]);
+        assert_eq!((n.verts.len(), n.faces.len()), (10, 3));
+    }
 }

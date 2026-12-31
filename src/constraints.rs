@@ -44,6 +44,18 @@ impl CKind {
             CKind::Radius(..) => tr("ui.radius"),
         }
     }
+    /// Passa ogni punto a cui il vincolo si riferisce. Cerchi e oggetti interi non hanno un punto da aggiornare.
+    pub fn each_ref(&mut self, f: &mut dyn FnMut(&mut PRef)) {
+        use CKind::*;
+        let v: Vec<&mut PRef> = match self {
+            Fixed(a, _) => vec![a],
+            Coincident(a, b) | Horizontal(a, b) | Vertical(a, b) | Distance(a, b, _) | Tangent(a, b, _) => vec![a, b],
+            Midpoint(a, b, c) => vec![a, b, c],
+            Parallel(a, b, c, d) | Perpendicular(a, b, c, d) | EqualLen(a, b, c, d) | Angle(a, b, c, d, _) => vec![a, b, c, d],
+            Radius(..) => vec![],
+        };
+        v.into_iter().for_each(f);
+    }
     pub fn refs(&self) -> Vec<PRef> {
         match *self {
             CKind::Fixed(a, _) => vec![a],
