@@ -528,6 +528,34 @@ impl App {
             });
         }
     }
+    /// Posto sulla griglia prospettica, al posto di X e Y. Falso: niente di scelto è in prospettiva.
+    fn plane_props(&mut self, ui: &mut Ui) -> bool {
+        use crate::persp::{self, Side};
+        let ids = persp::placed(&self.t().doc, &self.t().sel);
+        let Some(p) = ids.first().and_then(|i| self.t().doc.node(*i)?.plane.clone()) else { return false };
+        let Some(r) = persp::span(&self.t().doc, &ids) else { return false };
+        let mut side = p.side;
+        ui.horizontal(|ui| {
+            ui.label(tr("ui.persp_side"));
+            for (s, k) in [(Side::Left, "ui.persp_left"), (Side::Right, "ui.persp_right"), (Side::Floor, "ui.persp_floor")] { ui.selectable_value(&mut side, s, tr(k)); }
+        });
+        if side != p.side { self.act(tr(match side { Side::Left => "ui.persp_to_left", Side::Right => "ui.persp_to_right", Side::Floor => "ui.persp_to_floor" }), |d, s| { persp::turn(d, s, side); None }) }
+        let (mut x, mut y, mut z, mut w, mut h) = (r.x0, r.y0, p.z, r.width(), r.height());
+        egui::Grid::new("piano").num_columns(4).show(ui, |ui| {
+            let hint = if p.side == Side::Floor { ["ui.persp_fx", "ui.persp_fy", "ui.persp_fz"] } else { ["ui.persp_x", "ui.persp_y", "ui.persp_z"] };
+            ui.label("X").on_hover_text(tr(hint[0])); let mut on = num(ui, &mut x, 0.5); ui.label(tr("ui.width_short")); let mut big = num(ui, &mut w, 0.5); ui.end_row();
+            ui.label("Y").on_hover_text(tr(hint[1])); on |= num(ui, &mut y, 0.5); ui.label(tr("ui.height_short")); big |= num(ui, &mut h, 0.5); ui.end_row();
+            ui.label("Z").on_hover_text(tr(hint[2])); on |= num(ui, &mut z, 0.5); ui.end_row();
+            if on {
+                // tutte insieme, della stessa quantità
+                self.change(tr("ui.move"), |d| for i in &ids { d.edit(*i, |n| if let Some(q) = &mut n.plane { q.x += x - r.x0; q.y += y - r.y0; q.z += z - p.z }); });
+            }
+            if big && w > 0.01 && h > 0.01 && r.width() > 1e-9 && r.height() > 1e-9 {
+                self.change(tr("ui.resize"), |d| persp::resize(d, &ids, w / r.width(), h / r.height()));
+            }
+        });
+        true
+    }
     fn props(&mut self, ui: &mut Ui) {
         let Some(n) = self.first().cloned() else {
             let mut g = self.t().doc.grid;
@@ -545,7 +573,7 @@ impl App {
             return;
         };
         let many = self.t().sel.len() > 1;
-        if let Some(b) = ops::sel_bounds(&self.t().doc, &self.t().sel) {
+        if self.plane_props(ui) {} else if let Some(b) = ops::sel_bounds(&self.t().doc, &self.t().sel) {
             let (mut x, mut y, mut w, mut h) = (b.x0, b.y0, b.width(), b.height());
             egui::Grid::new("pos").num_columns(4).show(ui, |ui| {
                 ui.label("X"); let a = num(ui, &mut x, 0.5); ui.label(tr("ui.width_short")); let c = num(ui, &mut w, 0.5); ui.end_row();

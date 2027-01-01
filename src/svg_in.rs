@@ -733,6 +733,7 @@ impl<'a, 'i> In<'a, 'i> {
             // la visibilità si eredita ma un figlio può tornare visibile: si applica solo a chi si disegna
             n.visible = c.get("visibility").is_none_or(|v| v == "visible");
             let tips = if matches!(tag, "path" | "line" | "polyline" | "polygon") && n.visible { self.markers(&b, &c, depth) } else { vec![] };
+            crate::ops::seal(&mut n, true);
             if !tips.is_empty() {
                 n.name = tr("ui.path").into();
                 n = Node::new(tag, Kind::Group { children: std::iter::once(Arc::new(n)).chain(tips).collect(), layer: false, clip: false, layout: None }, vec![]);

@@ -530,6 +530,46 @@ mod tests {
         assert_eq!(run(1), run(1));
         assert_ne!(run(1), run(2));
     }
+    /// Distanza dal vicino più vicino (di mezzo e minima), irregolarità e margine dal bordo, rispetto allo spazio medio di un decoro.
+    fn habits(area: &[BezPath], p: &[Point]) -> [f64; 4] {
+        let g = ground(area, 40_000.).unwrap();
+        let unit = (g.at.len() as f64 / p.len() as f64).sqrt() * g.cell;
+        let mut near: Vec<f64> = p.iter().enumerate().map(|(i, a)| p.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| (*a - *b).hypot()).fold(f64::MAX, f64::min)).collect();
+        near.sort_by(f64::total_cmp);
+        let m = near.iter().sum::<f64>() / near.len() as f64;
+        let edge = p.iter().map(|p| { let k = (0..g.at.len()).min_by(|a, b| (g.at[*a] - *p).hypot2().total_cmp(&(g.at[*b] - *p).hypot2())).unwrap(); g.edge[k] }).fold(f64::MAX, f64::min);
+        [near[near.len() / 2] / unit, near[0] / unit, (near.iter().map(|v| (v - m).powi(2)).sum::<f64>() / near.len() as f64).sqrt() / m, edge / unit]
+    }
+    #[test]
+    fn natural_is_like_a_hand() {
+        // trenta figure in cui una persona ha spostato a mano i decori: il programma deve avere le stesse abitudini
+        let v: serde_json::Value = serde_json::from_str(include_str!("../prove/decori.json")).unwrap();
+        let (mut hand, mut grid, mut ours, mut n) = ([0.; 4], [0.; 4], [0.; 4], 0.);
+        for c in v.as_array().unwrap() {
+            let area = vec![BezPath::from_svg(c["shape"].as_str().unwrap()).unwrap()];
+            let half: Vec<f64> = c["sizes"].as_array().unwrap().iter().map(|k| k.as_f64().unwrap() / 2.).collect();
+            let size = half.iter().fold(0f64, |a, b| a.max(*b)) * 2.;
+            let start = places(&area, size, size * 1.08 * 5f64.powf(1. - c["density"].as_f64().unwrap() / 100.));
+            let by_hand: Vec<Point> = c["hand"].as_array().unwrap().iter().map(|p| Point::new(p[1].as_f64().unwrap(), p[2].as_f64().unwrap())).collect();
+            assert_eq!(start.len(), by_hand.len(), "{}", c["name"]);
+            let was: Vec<Point> = start.iter().map(|p| p.2).collect();
+            // lasciate com'erano: non dicono niente
+            if was.iter().zip(&by_hand).filter(|(a, b)| (**a - **b).hypot() < 1.).count() * 10 > was.len() * 9 { continue }
+            n += 1.;
+            let add = |s: &mut [f64; 4], v: [f64; 4], k: f64| s.iter_mut().zip(v).for_each(|(s, v)| *s += v * k);
+            add(&mut hand, habits(&area, &by_hand), 1.);
+            add(&mut grid, habits(&area, &was), 1.);
+            for seed in 1..4 {
+                let (mut p, mut k) = (start.clone(), start.iter().map(|(i, j, _)| (i + j).rem_euclid(half.len() as i64) as usize).collect::<Vec<_>>());
+                spread(&area, &mut p, &mut k, &half, seed, 0);
+                add(&mut ours, habits(&area, &p.iter().map(|p| p.2).collect::<Vec<_>>()), 1. / 3.);
+            }
+        }
+        for s in [&mut hand, &mut grid, &mut ours] { s.iter_mut().for_each(|v| *v /= n) }
+        eprintln!("vicino, vicino minimo, irregolarità, margine\n  a mano      {hand:.3?}\n  regolare    {grid:.3?}\n  distribuita {ours:.3?}");
+        assert!(n > 25.);
+        for (k, lim) in [0.05, 0.05, 0.03, 0.05].iter().enumerate() { assert!((ours[k] - hand[k]).abs() < *lim, "{k}: {ours:?} {hand:?}") }
+    }
     #[test]
     fn natural_on_odd_shapes() {
         // anello, isole separate, striscia più stretta del decoro, area minuscola: mai fuori, mai un errore

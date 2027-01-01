@@ -5,14 +5,16 @@ use crate::i18n::{keys, tr, trf};
 use crate::icons::{self, Tool};
 use crate::model::*;
 use crate::ops::{self, Al};
+use crate::persp;
 use egui::{vec2, Color32, Key, Pos2, RichText, Sense};
 use kurbo::{Affine, Point, Vec2};
 use std::time::{Duration, Instant};
 
 type Run = fn(&mut Doc, &[Id]) -> Result<Vec<Id>, String>;
 #[derive(Clone, Copy, PartialEq)]
-enum Need { Any, One, Two, Many, Line, Text }
+enum Need { Any, One, Two, Many, Line, Text, Plane, Wall(persp::Side), Holes }
 /// Un comando: la stessa funzione serve per l'anteprima e per l'esecuzione, quindi coincidono sempre.
+#[derive(Clone, Copy)]
 struct Item { key: &'static str, sc: &'static str, need: Need, run: Run }
 pub struct Menu {
     at: Pos2,
@@ -29,7 +31,14 @@ pub struct Menu {
     rev: u64,
     /// primo fotogramma: il clic che apre il menu non deve anche chiuderlo
     fresh: bool,
+    /// forma intermedia scelta: il menu sparisce, sulla tela restano la figura e il suo cursore finché non si accetta
+    held: bool,
+    /// angolo del cursore sotto la figura
+    spot: Option<Pos2>,
+    /// solo le voci della prospettiva
+    wall: bool,
 }
+const HALF: &str = "ui.morph_half";
 fn keep(s: &[Id]) -> Result<Vec<Id>, String> { Ok(s.to_vec()) }
 fn made(o: Option<Id>) -> Result<Vec<Id>, String> { o.map(|i| vec![i]).ok_or(tr("ui.the_operation_failed").into()) }
 fn about_center(d: &mut Doc, s: &[Id], m: Affine) -> Result<Vec<Id>, String> {
@@ -63,7 +72,7 @@ static SHAPES: &[Item] = &[
 ];
 static RELATE: &[Item] = &[
     i("ui.morph_steps", "", Two, morph),
-    i("ui.morph_half", "", Two, ops::halfway),
+    i("ui.morph_half", "", Two, |d, s| ops::halfway(d, s, 0.5)),
     i("ui.along_line", "", Line, |d, s| ops::along_line(d, s, false)),
     i("ui.along_line_turn", "", Line, |d, s| ops::along_line(d, s, true)),
     i("ui.clip_with_topmost_shape", "Ctrl+7", Many, |d, s| made(ops::group(d, &ops::shapes(d, s), true))),
@@ -78,7 +87,17 @@ static SINGLE: &[Item] = &[
     i("ui.convert_to_path", "Ctrl+Shift+C", Any, |d, s| { let v = ops::to_paths(d, s); if v.is_empty() { Err(tr("ui.nothing_to_convert").into()) } else { Ok(v) } }),
     i("ui.expand_appearance_strokes_and_effects", "", Any, |d, s| Ok(ops::expand(d, s))),
     i("ui.break_apart_subpaths", "Ctrl+Shift+K", Any, ops::break_apart),
+    i("ui.split_holes", "", Holes, ops::split_holes),
 ];
+const PLANE: [Item; 4] = [
+    i("ui.persp_to_left", "", Wall(persp::Side::Left), |d, s| { persp::turn(d, s, persp::Side::Left); keep(s) }),
+    i("ui.persp_to_right", "", Wall(persp::Side::Right), |d, s| { persp::turn(d, s, persp::Side::Right); keep(s) }),
+    i("ui.persp_to_floor", "", Wall(persp::Side::Floor), |d, s| { persp::turn(d, s, persp::Side::Floor); keep(s) }),
+    i("ui.persp_take", "", Plane, |d, s| { persp::lift(d, s); keep(s) }),
+];
+/// Doppio clic con la Griglia prospettica: una figura piatta ha una voce sola.
+static PUT: &[Item] = &[i("ui.persp_put", "", Any, |d, s| if persp::place(d, s) { d.persp.on = true; keep(s) } else { Err(tr("ui.persp_cannot").into()) })];
+static PLACED: &[Item] = &PLANE;
 static GROUPS: &[Item] = &[
     i("ui.text_flip", "", Text, ops::flip_text),
     i("ui.group", "Ctrl+G", Any, |d, s| made(ops::group(d, s, false))),
@@ -109,6 +128,7 @@ static ALIGN: &[Item] = &[
 ];
 
 const WIDTH: f32 = 292.;
+const NARROW: f32 = 196.;
 impl App {
     /// Tasto destro sulla tela: `at` sullo schermo, `q` nel documento.
     pub fn open_menu(&mut self, at: Pos2, q: Point, tol: f64, scr: egui::Rect, to_screen: impl Fn(Point) -> Pos2) {
@@ -128,9 +148,20 @@ impl App {
             let (l, r) = (to_screen(Point::new(b.x0, b.y0)).x - 24., to_screen(Point::new(b.x1, b.y0)).x + 34.);
             if r + WIDTH + 24. < scr.right() { at.x = r.max(scr.left()) } else if l - WIDTH - 24. > scr.left() { at.x = l - WIDTH - 24. }
         }
-        let need = if empty { 180. } else if n > 1 { 826. } else { 490. };
+        let need = if empty { 180. } else if n > 1 { 826. } else { 510. } + if persp::placed(&self.t().doc, &self.t().sel).is_empty() { 0. } else { 120. };
         at.y = at.y.min(scr.bottom() - need).max(scr.top() + 6.);
-        self.cv.menu = Some(Menu { at, many: n > 1, empty, hover: None, shown: None, result: vec![], quiet: None, rev, fresh: true });
+        self.cv.menu = Some(Menu { at, many: n > 1, empty, hover: None, shown: None, result: vec![], quiet: None, rev, fresh: true, held: false, spot: None, wall: false });
+    }
+    /// Menu della Griglia prospettica: di fianco alla figura, all'altezza del puntatore, così l'anteprima si vede.
+    pub fn open_plane_menu(&mut self, at: Pos2, scr: egui::Rect, to_screen: impl Fn(Point) -> Pos2) {
+        self.close_menu();
+        let t = self.t();
+        let (l, r) = ops::sel_bounds(&t.doc, &t.sel).map_or((at.x, at.x), |b| (to_screen(Point::new(b.x0, b.y0)).x, to_screen(Point::new(b.x1, b.y0)).x));
+        let w = NARROW + 24.;
+        let x = if r + 24. + w < scr.right() { r + 24. } else if l - 24. - w > scr.left() { l - 24. - w } else { (at.x + 14.).min(scr.right() - w) };
+        let at = egui::pos2(x.max(scr.left() + 6.), (at.y - 14.).min(scr.bottom() - 110.).max(scr.top() + 6.));
+        let rev = t.rev;
+        self.cv.menu = Some(Menu { at, many: false, empty: false, hover: None, shown: None, result: vec![], quiet: None, rev, fresh: true, held: false, spot: None, wall: true });
     }
     pub fn close_menu(&mut self) {
         self.cv.menu = None;
@@ -147,19 +178,23 @@ impl App {
         let (k, fail) = m.shown.as_ref()?;
         Some(match fail {
             Some(f) => (format!("{}: {f}", tr(k)), &[]),
+            None if m.held => (tr("ui.morph_hold").into(), &m.result),
             None => (trf("ui.preview_of", &[tr(k).into()]), &m.result),
         })
     }
     pub fn context_menu(&mut self, ctx: &egui::Context) {
         let Some(m) = &self.cv.menu else { return };
-        let (at, many, empty, quiet, new) = (m.at, m.many, m.empty, m.quiet, m.fresh);
+        if m.held { return self.between(ctx) }
+        let (at, many, empty, quiet, new, wall) = (m.at, m.many, m.empty, m.quiet, m.fresh, m.wall);
         // una scorciatoia ha cambiato il documento: l'anteprima non vale più
         if m.rev != self.t().rev { self.end_preview() }
         let count = ops::shapes(&self.t().doc, &self.t().sel).len();
         let has = !self.t().sel.is_empty();
         let line = many && ops::guide_line(&self.t().doc, &self.t().sel).is_some();
         let text = self.t().sel.iter().any(|i| self.t().doc.node(*i).is_some_and(|n| matches!(&n.kind, Kind::Text(t) if t.on_path.is_none())));
-        let ok = |n: Need| has && match n { Any => true, One => count == 1, Two => count == 2, Many => count > 1, Line => line, Text => text };
+        let plane = has && !persp::placed(&self.t().doc, &self.t().sel).is_empty();
+        let holes = has && ops::holed(&self.t().doc, &self.t().sel);
+        let ok = |n: Need| has && match n { Any => true, One => count == 1, Two => count == 2, Many => count > 1, Line => line, Text => text, Plane => plane, Holes => holes, Wall(s) => plane && persp::can_turn(&self.t().doc, &self.t().sel, s) };
         let (mut over, mut run, mut other): (Option<&'static Item>, Option<&'static Item>, Option<u8>) = (None, None, None);
         let scr = ctx.screen_rect();
         let area = egui::Area::new(egui::Id::new("menu_contestuale")).order(egui::Order::Foreground).fixed_pos(at).default_size(vec2(WIDTH + 24., scr.height())).constrain_to(scr.shrink(6.));
@@ -171,7 +206,7 @@ impl App {
             // si riapre sempre dall'inizio
             if new { list = list.vertical_scroll_offset(0.) }
             egui::Frame::popup(ui.style()).show(ui, |ui| list.show(ui, |ui| {
-                ui.set_width(WIDTH);
+                ui.set_width(if wall { NARROW } else { WIDTH });
                 ui.spacing_mut().item_spacing.y = 1.;
                 if empty {
                     for (i, (k, sc)) in [("ui.paste", "Ctrl+V"), ("ui.select_all", "Ctrl+A"), ("ui.fit_to_window", "Ctrl+0")].into_iter().enumerate() {
@@ -183,15 +218,17 @@ impl App {
                     }
                     return;
                 }
-                let lists: &[(&str, &'static [Item])] = if many {
+                let lists: &[(&str, &'static [Item])] = if wall { if plane { &[("", PLACED)] } else { &[("", PUT)] } } else if many {
                     &[("ui.shapes", SHAPES), ("ui.together", RELATE), ("ui.arrange", GROUPS), ("", ORDER), ("", TURN), ("", EDIT)]
                 } else {
                     &[("ui.shapes", ABOVE), ("", SINGLE), ("ui.arrange", GROUPS), ("", ORDER), ("", TURN), ("", EDIT)]
                 };
-                for (k, (title, l)) in lists.iter().enumerate() {
+                // chi è in prospettiva ha le sue voci in cima, sotto il loro nome
+                let first: &[(&str, &'static [Item])] = if plane && !wall { &[("ui.perspective", PLACED)] } else { &[] };
+                for (k, (title, l)) in first.iter().chain(lists).enumerate() {
                     if k > 0 { ui.separator(); }
                     if !title.is_empty() { ui.label(RichText::new(tr(title)).small().weak()); }
-                    for x in l.iter().filter(|x| x.need != Text || text) {
+                    for x in l.iter().filter(|x| !matches!(x.need, Text | Plane | Wall(_) | Holes) || ok(x.need)) {
                         let r = row(ui, tr(x.key), x.sc, ok(x.need));
                         if r.hovered() && ok(x.need) { over = Some(x) }
                         if r.clicked() { run = Some(x) }
@@ -218,11 +255,19 @@ impl App {
             self.close_menu();
             return self.convert_to_path();
         }
+        if let Some(x) = run.filter(|x| x.key == HALF) {
+            // non si applica ancora: prima si sceglie a chi somigliare
+            if self.cv.menu.as_ref().is_some_and(|m| m.shown.as_ref().is_none_or(|s| s.0 != HALF)) { self.try_out(x) }
+            let fail = self.cv.menu.as_ref().and_then(|m| m.shown.as_ref()?.1.clone());
+            match fail { Some(e) => { self.close_menu(); self.say(e) } None => if let Some(m) = &mut self.cv.menu { m.held = true } }
+            ctx.request_repaint();
+            return;
+        }
         if let Some(x) = run {
             self.end_preview();
             let s = self.t().sel.clone();
             let mut d = self.t().doc.clone();
-            match (x.run)(&mut d, &s) {
+            match self.apply(x, &mut d, &s) {
                 Ok(v) => {
                     self.change(tr(x.key), |o| *o = d);
                     let t = self.tab();
@@ -233,11 +278,12 @@ impl App {
                 }
                 Err(e) => self.say(e),
             }
+            if wall { return self.close_menu() }
             let r = self.t().rev;
             if let Some(m) = &mut self.cv.menu { (m.quiet, m.rev) = (Some(x.key), r) }
         } else if let Some(o) = other {
             self.close_menu();
-            match o { 0 => self.paste(""), 1 => self.select_all(), 2 => self.tab().fit = true, 3 => self.open_page_size(), 4 => self.start_page_crop(), _ => self.fit_page(false) }
+            match o { 0 => self.paste_any(), 1 => self.select_all(), 2 => self.tab().fit = true, 3 => self.open_page_size(), 4 => self.start_page_crop(), _ => self.fit_page(false) }
             return;
         } else {
             let key = over.map(|x| x.key);
@@ -260,6 +306,70 @@ impl App {
         let away = !fresh && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p)));
         if away || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) || self.modal_open() { self.close_menu() }
     }
+    /// Cursore sotto la forma intermedia: appare dopo il clic sulla voce, non mentre la si guarda in anteprima.
+    fn between(&mut self, ctx: &egui::Context) {
+        let rev = self.t().rev;
+        let Some(m) = &self.cv.menu else { return };
+        let on = m.rev == rev && matches!(&m.shown, Some((k, None)) if *k == HALF);
+        let fig = self.cv.preview.as_ref().filter(|_| on).and_then(|d| ops::sel_bounds(d, &m.result));
+        // una scorciatoia ha cambiato il documento, o non c'è più niente da mostrare
+        let Some(fig) = fig else { return self.close_menu() };
+        let (t, r) = (self.t(), self.cv.area);
+        let y = |y: f64| (y * t.zoom + t.pan.y) as f32 + r.min.y;
+        let (x, top, bottom) = ((fig.center().x * t.zoom + t.pan.x) as f32 + r.min.x, y(fig.y0), y(fig.y1));
+        const W: f32 = 292.;
+        const H: f32 = 40.;
+        // sotto la figura; sopra se lì non ci sta
+        let y = if bottom + 14. + H < r.bottom() || top - 14. - H < r.top() { bottom + 14. } else { top - 14. - H };
+        let goal = egui::pos2((x - W / 2.).min(r.right() - W - 6.).max(r.left() + 6.), y.min(r.bottom() - H - 6.).max(r.top() + 6.));
+        let spot = m.spot.unwrap_or(goal);
+        let (was, mut half) = (self.cv.half * 100., self.cv.half * 100.);
+        // l'Invio che conferma un numero scritto a mano non accetta anche la forma
+        let typing = ctx.wants_keyboard_input();
+        let mut yes = false;
+        let a = egui::Area::new(egui::Id::new("forma_intermedia")).order(egui::Order::Foreground).fixed_pos(spot).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| ui.horizontal(|ui| {
+                ui.spacing_mut().slider_width = 168.;
+                let r = ui.add(egui::Slider::new(&mut half, 0.0..=100.).smart_aim(false).fixed_decimals(0).suffix("%"));
+                // il cursore di egui ascolta solo il trascinamento: il doppio clic si legge da qui
+                let two = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary) && i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p) && p.x < r.rect.left() + 168.));
+                if two { half = 50. }
+                yes = ui.add(egui::Button::new(RichText::new(tr("ui.morph_accept")).color(Color32::WHITE)).fill(Color32::from_rgb(38, 132, 255))).clicked();
+                r.dragged()
+            }).inner).inner
+        });
+        // mentre si trascina il cursore resta fermo sotto il puntatore; poi raggiunge la figura
+        let step = if a.inner { 0. } else { 1. - (-18. * ctx.input(|i| i.stable_dt)).exp() };
+        let next = spot + (goal - spot) * step;
+        if !a.inner && (goal - next).length() > 0.5 { ctx.request_repaint() }
+        if let Some(m) = &mut self.cv.menu { m.spot = Some(if (goal - next).length() > 0.5 { next } else { goal }) }
+        let half_item = RELATE.iter().find(|x| x.key == HALF).unwrap();
+        if half != was { self.cv.half = half / 100.; self.try_out(half_item) }
+        let (enter, esc) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Enter), i.consume_key(egui::Modifiers::NONE, Key::Escape)));
+        if yes || enter && !typing {
+            self.close_menu();
+            let s = self.t().sel.clone();
+            let mut d = self.t().doc.clone();
+            match self.apply(half_item, &mut d, &s) {
+                Ok(v) => {
+                    self.change(tr(HALF), |o| *o = d);
+                    let t = self.tab();
+                    t.sel = v;
+                    t.nsel.clear();
+                    self.pn.item = None;
+                    self.clean_sel();
+                }
+                Err(e) => self.say(e),
+            }
+            return;
+        }
+        // un clic altrove annulla: le due forme non sono mai state toccate
+        let away = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !a.response.rect.contains(p)));
+        if away || esc || self.modal_open() { self.close_menu() }
+    }
+    fn apply(&self, x: &Item, d: &mut Doc, s: &[Id]) -> Result<Vec<Id>, String> {
+        if x.key == HALF { ops::halfway(d, s, self.cv.half) } else { (x.run)(d, s) }
+    }
     fn try_out(&mut self, x: &'static Item) {
         self.end_preview();
         let s = self.t().sel.clone();
@@ -267,7 +377,7 @@ impl App {
         let mut result = vec![];
         let fail = if s.len() > 400 { Some(tr("ui.preview_too_large").to_string()) } else {
             let mut d = self.t().doc.clone();
-            match (x.run)(&mut d, &s) {
+            match self.apply(x, &mut d, &s) {
                 Ok(v) => {
                     ops::settle(&mut d, &v);
                     result = v;

@@ -1388,40 +1388,68 @@ pub fn net_faces(net: &Network, eps: f64) -> Vec<NetFace> {
         if h % 2 == 0 { c } else { CubicBez::new(c.p3, c.p2, c.p1, c.p0) }
     };
     let org = |h: usize| if h % 2 == 0 { net.edges[h / 2].a } else { net.edges[h / 2].b };
-    let mut star: Vec<Vec<(f64, usize)>> = vec![vec![]; net.verts.len()];
-    for h in 0..net.edges.len() * 2 { star[org(h)].push((0., h)) }
-    for s in &mut star {
-        // i bordi si ordinano guardandoli tutti alla stessa distanza dal nodo: due che partono quasi insieme
-        // si distinguono solo così, se uno è lungo e l'altro corto
-        let c: Vec<CubicBez> = s.iter().map(|x| cub(x.1)).collect();
-        let far = |c: &CubicBez, t: f64| (c.eval(t) - c.p0).hypot();
-        let r = c.iter().map(|c| far(c, 0.05).max(far(c, 0.02))).fold(f64::MAX, f64::min);
-        for (x, c) in s.iter_mut().zip(&c) {
-            let (mut lo, mut hi) = (0., 0.05);
-            for _ in 0..30 { let m = (lo + hi) / 2.; if far(c, m) < r { lo = m } else { hi = m } }
-            x.0 = (c.eval(hi) - c.p0).angle();
+    // `ahead`: due bordi che partono uno sull'altro si ordinano dove si separano, non subito
+    let trace = |ahead: bool| -> Vec<Vec<usize>> {
+        let mut star: Vec<Vec<(f64, usize)>> = vec![vec![]; net.verts.len()];
+        for h in 0..net.edges.len() * 2 { star[org(h)].push((0., h)) }
+        for s in &mut star {
+            // i bordi si ordinano guardandoli tutti alla stessa distanza dal nodo: due che partono quasi insieme
+            // si distinguono solo così, se uno è lungo e l'altro corto
+            let c: Vec<CubicBez> = s.iter().map(|x| cub(x.1)).collect();
+            let far = |c: &CubicBez, t: f64| (c.eval(t) - c.p0).hypot();
+            let r = c.iter().map(|c| far(c, 0.05).max(far(c, 0.02))).fold(f64::MAX, f64::min);
+            for (x, c) in s.iter_mut().zip(&c) {
+                let (mut lo, mut hi) = (0., 0.05);
+                for _ in 0..30 { let m = (lo + hi) / 2.; if far(c, m) < r { lo = m } else { hi = m } }
+                x.0 = (c.eval(hi) - c.p0).angle();
+            }
+            s.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // due bordi che partono uno sull'altro si guardano più avanti, dove si separano
+            let n = s.len();
+            if n < 3 || !ahead { continue }
+            for _ in 0..n {
+                let mut calm = true;
+                for i in 0..n {
+                    let (a, b) = (cub(s[i].1), cub(s[(i + 1) % n].1));
+                    let at = |c: &CubicBez, r: f64| { let Some(k) = (1..=64).find(|k| far(c, *k as f64 / 64.) >= r) else { return c.p3 - c.p0 }; let (mut lo, mut hi) = ((k - 1) as f64 / 64., k as f64 / 64.); for _ in 0..30 { let m = (lo + hi) / 2.; if far(c, m) < r { lo = m } else { hi = m } } c.eval(hi) - c.p0 };
+                    let (mut p, mut q) = (at(&a, r), at(&b, r));
+                    if (p - q).hypot() >= eps * 4. { continue }
+                    let end = (a.p3 - a.p0).hypot().min((b.p3 - b.p0).hypot());
+                    let mut k = r * 1.5;
+                    while (p - q).hypot() < eps * 4. && k < end { (p, q) = (at(&a, k), at(&b, k)); k *= 1.5 }
+                    if (p - q).hypot() >= eps * 4. && p.cross(q) < 0. { let j = (i + 1) % n; let t = s[i].1; s[i].1 = s[j].1; s[j].1 = t; calm = false }
+                }
+                if calm { break }
+            }
         }
-        s.sort_by(|a, b| a.0.total_cmp(&b.0));
-    }
-    let next = |h: usize| {
-        let tw = h ^ 1;
-        let s = &star[org(tw)];
-        let i = s.iter().position(|x| x.1 == tw).unwrap();
-        s[(i + s.len() - 1) % s.len()].1
+        let next = |h: usize| {
+            let tw = h ^ 1;
+            let s = &star[org(tw)];
+            let i = s.iter().position(|x| x.1 == tw).unwrap();
+            s[(i + s.len() - 1) % s.len()].1
+        };
+        let mut seen = vec![false; net.edges.len() * 2];
+        (0..seen.len()).filter_map(|h| {
+            if seen[h] { return None }
+            let (mut c, mut k) = (vec![], h);
+            while !seen[k] { seen[k] = true; c.push(k); k = next(k) }
+            Some(c)
+        }).collect()
     };
-    let mut seen = vec![false; net.edges.len() * 2];
+    // in un disegno piano i giri sono bordi - nodi + 2 per ogni pezzo staccato: meno vuol dire un ordine sbagliato a un nodo
+    let mut group: Vec<usize> = (0..net.verts.len()).collect();
+    fn top(p: &mut [usize], mut i: usize) -> usize { while p[i] != i { p[i] = p[p[i]]; i = p[i] } i }
+    for e in &net.edges { let (a, b) = (top(&mut group, e.a), top(&mut group, e.b)); group[a] = b }
+    let mut used = vec![false; net.verts.len()];
+    net.edges.iter().for_each(|e| (used[e.a], used[e.b]) = (true, true));
+    let live: Vec<usize> = (0..used.len()).filter(|i| used[*i]).collect();
+    let pieces = live.iter().filter(|i| group[**i] == **i).count();
+    let mut cycles = trace(false);
+    if cycles.len() + live.len() < net.edges.len() + 2 * pieces { let c = trace(true); if c.len() > cycles.len() { cycles = c } }
     let (mut inner, mut outer) = (vec![], vec![]);
-    for h in 0..seen.len() {
-        if seen[h] {
-            continue;
-        }
-        let (mut cyc, mut k, mut area) = (vec![], h, 0.);
-        while !seen[k] {
-            seen[k] = true;
-            area += cub(k).signed_area();
-            cyc.push((k / 2, k % 2 == 1));
-            k = next(k);
-        }
+    for c in cycles {
+        let area: f64 = c.iter().map(|k| cub(*k).signed_area()).sum();
+        let cyc = c.into_iter().map(|k| (k / 2, k % 2 == 1)).collect::<Vec<_>>();
         if area > eps { inner.push((area, cyc)) } else if area < -eps { outer.push(cyc) }
     }
     inner.sort_by(|a, b| a.0.total_cmp(&b.0));

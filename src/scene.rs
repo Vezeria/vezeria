@@ -471,7 +471,8 @@ pub fn mean_color(doc: &Doc, id: Id, proof: &Proof, busy: &[Id]) -> Color {
 }
 impl Em<'_> {
     fn fill(&mut self, b: BezPath, paint: Paint, evenodd: bool, alpha: f32, over: bool, src: Option<(Arc<BezPath>, Stroke)>) {
-        if b.elements().len() < 3 {
+        // una curva sola racchiude già un'area; una linea dritta no
+        if b.elements().len() < 3 && !b.elements().iter().any(|e| matches!(e, kurbo::PathEl::CurveTo(..) | kurbo::PathEl::QuadTo(..))) {
             return;
         }
         if let Paint::Pattern { id, xf, fixed } = &paint {
@@ -646,10 +647,8 @@ fn leaf(cx: &Ctx, n: &Node, tol: f64, world: Affine) -> Vec<Cmd> {
         Kind::Blend { a, b, steps, ease } => {
             e.out.extend(leaf_xf(cx, a, tol, world));
             if let Some(m) = crate::morph::Between::new(doc, a, b) {
-                for i in 1..=(*steps).min(500) {
-                    let (p, st) = m.at((i as f64 / (*steps + 1) as f64).powf(ease.max(0.05)));
-                    e.styled(&p, &st);
-                }
+                let mid: Vec<Node> = (1..=(*steps).min(500)).into_par_iter().flat_map(|i| m.nodes((i as f64 / (*steps + 1) as f64).powf(ease.max(0.05)))).collect();
+                for n in mid { e.out.extend(leaf(cx, &n, tol, world)) }
             }
             e.out.extend(leaf_xf(cx, b, tol, world));
         }

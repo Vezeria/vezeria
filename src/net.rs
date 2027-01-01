@@ -21,7 +21,7 @@ struct Edit {
 fn cub(n: &Network, e: &NetEdge) -> CubicBez {
     CubicBez::new(n.verts[e.a], e.ha, e.hb, n.verts[e.b])
 }
-fn straight(c: &CubicBez) -> bool {
+pub fn straight(c: &CubicBez) -> bool {
     let l = c.p3 - c.p0;
     let k = l.hypot();
     k > 1e-9 && [c.p1, c.p2].iter().all(|p| { let d = *p - c.p0; l.cross(d).abs() / k < k * 1e-3 && (-1e-6..=1. + 1e-6).contains(&(l.dot(d) / (k * k))) })
@@ -208,10 +208,33 @@ impl Network {
         e.finish(self);
         true
     }
+    pub fn joined(&self, a: usize, b: usize) -> bool { a != b && joined(self, a, b) }
+    /// Toglie il bordo fra due nodi; se sono più d'uno, il più corto: la linea che divide un cerchio, non il cerchio.
+    pub fn disconnect(&mut self, a: usize, b: usize) -> bool {
+        let len = |e: &NetEdge| cub(self, e).arclen(1e-3);
+        let Some(i) = (0..self.edges.len()).filter(|i| { let e = &self.edges[*i]; a != b && (e.a == a && e.b == b || e.a == b && e.b == a) }).min_by(|x, y| len(&self.edges[*x]).total_cmp(&len(&self.edges[*y]))) else { return false };
+        let mut e = Edit::new(self);
+        self.edges.remove(i);
+        e.own.remove(i);
+        e.finish(self);
+        true
+    }
     /// Toglie dei nodi ricollegando i loro vicini.
     pub fn drop_verts(&mut self, v: &[usize]) {
         let mut e = Edit::new(self);
         for i in v.iter().filter(|i| **i < self.verts.len()).copied().collect::<Vec<_>>() { e.remove(self, i) }
+        e.finish(self);
+    }
+    /// Toglie una zona e i bordi che non servono più a nessuno; con `bare` anche gli altri fra due zone vuote.
+    pub fn drop_face(&mut self, k: usize, bare: bool) {
+        if k >= self.faces.len() { return }
+        // in una rete tutta senza colore le zone vicine non sono vuote: sono fatte così
+        let lines = self.faces.iter().all(|f| f.paint.is_none());
+        self.faces[k].paint = None;
+        let mut e = Edit::new(self);
+        let empty = |o: &Own| match o { Own::Face(i) => *i == k || !lines && e.paints[*i].is_none(), _ => true };
+        let gone: Vec<usize> = (0..self.edges.len()).filter(|i| e.own[*i].iter().all(empty) && (bare && !lines || e.own[*i].contains(&Own::Face(k)))).collect();
+        for i in gone.into_iter().rev() { self.edges.remove(i); e.own.remove(i); }
         e.finish(self);
     }
     /// Sostituisce dei nodi con uno solo, nel loro baricentro. None: sono meno di due o non resterebbe nessun bordo.
@@ -290,6 +313,49 @@ mod tests {
         n.add_vert(e, t);
         let i = n.face_at(Point::new(5., 1.)).unwrap();
         assert!(n.faces[i].paint == col(0.5) && n.faces.len() == 4);
+    }
+    #[test]
+    fn disconnecting_undoes_connecting() {
+        // un cerchio diviso da un diametro: fra i due nodi ci sono tre bordi
+        let mut n = geom::build_network(&[(crate::model::ellipse_path(Point::new(5., 5.), 5., 5.), col(1.))]);
+        let (a, b) = (v(&n, 0., 5.), v(&n, 10., 5.));
+        let was = n.clone();
+        assert!(!n.joined(a, b) && !n.disconnect(a, b));
+        assert!(n.connect(a, b) && n.joined(a, b));
+        assert!(n.disconnect(a, b));
+        assert_eq!((n.faces.len(), n.edges.len(), n.verts.len()), (was.faces.len(), was.edges.len(), was.verts.len()));
+        assert!(n.faces[0].paint == col(1.) && (area(&n, 0) - area(&was, 0)).abs() < 1e-6);
+        // due zone diventano una, col colore di quella che ha più bordo
+        let mut n = geom::build_network(&[quad(0., 10., col(1.)), quad(10., 14., col(0.5))]);
+        let (a, b) = (v(&n, 10., 0.), v(&n, 10., 10.));
+        assert!(n.disconnect(a, b));
+        assert!(n.faces.len() == 1 && n.faces[0].paint == col(1.) && (area(&n, 0) - 140.).abs() < 0.1);
+    }
+    #[test]
+    fn deleting_regions_leaves_nothing_behind() {
+        let start = || geom::build_network(&[quad(0., 10., col(1.)), quad(10., 20., col(0.5)), quad(20., 30., col(0.2))]);
+        let mut n = start();
+        let k = n.face_at(Point::new(5., 5.)).unwrap();
+        n.drop_face(k, true);
+        assert_eq!((n.faces.len(), n.edges.len(), n.verts.len()), (2, 7, 6));
+        assert!(n.face_at(Point::new(15., 5.)).is_some_and(|k| n.faces[k].paint == col(0.5)));
+        while !n.faces.is_empty() { n.drop_face(0, true) }
+        assert!(n.edges.is_empty() && n.verts.is_empty());
+        // in mezzo: resta il vuoto, coi vicini intatti
+        let mut n = start();
+        n.drop_face(n.face_at(Point::new(15., 5.)).unwrap(), true);
+        assert_eq!(n.faces.iter().filter(|f| f.paint.is_some()).count(), 2);
+        assert_eq!(n.faces.len(), 2);
+        // zone già scolorite prima: spariscono insieme all'ultima
+        let mut n = start();
+        n.faces[0].paint = None;
+        n.faces[1].paint = None;
+        n.drop_face(2, true);
+        assert!(n.edges.is_empty());
+        // una rete di sole linee perde solo la zona scelta
+        let mut n = geom::build_network(&[quad(0., 10., None), quad(10., 20., None)]);
+        n.drop_face(n.face_at(Point::new(5., 5.)).unwrap(), true);
+        assert_eq!((n.faces.len(), n.edges.len()), (1, 4));
     }
     #[test]
     fn a_loose_end_joined_closes_its_side() {

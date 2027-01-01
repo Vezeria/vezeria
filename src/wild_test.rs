@@ -93,6 +93,7 @@ fn edit(d0: &Doc) -> Result<(), String> {
         Ok(())
     })?;
     run("aggiusta forme", &|d| { for i in &some { let _ = crate::tidy::tidy(d, *i, &Default::default()); } Ok(()) })?;
+    run("standardizza", &|d| { let o = crate::tidy::Opts { standard: true, ..Default::default() }; for i in &some { let _ = crate::tidy::tidy_at(d, *i, &some, &o); } Ok(()) })?;
     run("incroci", &|d| { ops::crossing(d, r.center()); Ok(()) })
 }
 fn one(p: &Path) -> (String, [f64; 5], String) {

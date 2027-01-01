@@ -1,6 +1,6 @@
 [package]
 name = "vezeria"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.89"
 description = "Modern SVG editor: CMYK, spot colors, GPU canvas, constraints, procedural nodes, versions"
@@ -28,6 +28,8 @@ fontdb = "0.23"
 rustybuzz = "0.20"
 moxcms = "0.7"
 rfd = "0.15"
+# pictures in the clipboard; egui already uses this library for text
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 vtracer = "0.6"
 serde = { version = "1", features = ["derive", "rc"] }

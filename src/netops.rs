@@ -26,9 +26,12 @@ pub enum Rule {
     /// ogni sovrapposizione diventa una regione
     Divide,
     /// il secondo strato è una linea: divide le regioni che attraversa da parte a parte
-    Knife,
+    /// Vero: resta anche se unisce un bordo a un buco, senza dividere
+    Knife(bool),
     /// le zone nella sagoma diventano una regione sola, o spariscono; il primo strato è la rete
     Build(Poly, Option<Paint>, bool),
+    /// chi c'è in quel punto e di che colore, detti da fuori
+    Show(Box<dyn Fn(Point) -> Option<usize>>, Vec<Option<Paint>>),
 }
 impl Layer {
     pub fn net(n: &Network) -> Layer {
@@ -51,7 +54,8 @@ impl Layer {
         let a = geom::poly_area(&p).abs();
         Layer { net: false, curves: c.segments().map(geom::cubic).collect(), zones: if p.is_empty() { vec![] } else { vec![(p, a, paint, true)] } }
     }
-    fn line(a: Point, b: Point) -> Layer {
+    pub fn curves(curves: Vec<CubicBez>) -> Layer { Layer { net: false, curves, zones: vec![] } }
+    pub fn line(a: Point, b: Point) -> Layer {
         Layer { net: false, curves: vec![CubicBez::new(a, a.lerp(b, 1. / 3.), a.lerp(b, 2. / 3.), b)], zones: vec![] }
     }
     /// Oggetto del documento, visto dopo `to`.
@@ -68,16 +72,19 @@ impl Layer {
     }
 }
 fn fill(s: &Style) -> Option<Paint> { s.iter().rev().find(|s| s.visible && matches!(s.look, Look::Fill { .. })).map(|s| s.paint().clone()) }
-fn moved(n: &Network, w: Affine) -> Network {
+pub fn moved(n: &Network, w: Affine) -> Network {
     let mut n = n.clone();
     n.verts.iter_mut().for_each(|p| *p = w * *p);
     n.edges.iter_mut().for_each(|e| (e.ha, e.hb) = (w * e.ha, w * e.hb));
     n.faces.iter_mut().filter_map(|f| f.paint.as_mut()).for_each(|p| p.transform(w));
+    // allo specchio il giro di ogni zona va percorso al contrario, o destra e sinistra dei bordi si scambiano
+    if w.determinant() < 0. { n.faces.iter_mut().flat_map(|f| &mut f.cycles).for_each(|c| { c.reverse(); c.iter_mut().for_each(|e| e.1 = !e.1) }) }
     n
 }
 impl Rule {
     /// Chi dà il colore a questo punto; `None` se resta fuori.
     fn label(&self, l: &[Layer], q: Point) -> Option<Label> {
+        if let Rule::Show(f, _) = self { return f(q).map(|i| (0, i)) }
         let hit: Vec<Label> = l.iter().enumerate().filter_map(|(i, l)| Some((i, l.zone(q, false)?))).collect();
         // le regioni delle reti restano quelle che erano, poi vale chi sta più in basso; una zona vuota cede a una colorata
         let first = || hit.iter().copied().min_by_key(|h| (l[h.0].zones[h.1].2.is_none(), !l[h.0].net, h.0));
@@ -87,15 +94,16 @@ impl Rule {
             Rule::Intersect => (hit.len() == l.len()).then(first).flatten(),
             Rule::Xor => (hit.len() % 2 == 1).then(first).flatten(),
             Rule::Divide => hit.iter().rev().copied().min_by_key(|h| l[h.0].zones[h.1].2.is_none()),
-            Rule::Knife => hit.first().copied().filter(|h| h.0 == 0),
+            Rule::Knife(_) => hit.first().copied().filter(|h| h.0 == 0),
             Rule::Build(m, _, erase) => if geom::poly_contains(m, q) { (!erase).then_some((MASK, 0)) } else { hit.first().copied().filter(|h| h.0 == 0) },
+            Rule::Show(..) => None,
         }
     }
     /// Qui le linee di una rete senza colore ai lati vanno tolte?
     fn erased(&self, l: &[Layer], own: usize, q: Point) -> bool {
         let others = || l.iter().enumerate().filter(|(i, _)| *i != own).map(|(_, l)| l.zone(q, false).is_some());
         match self {
-            Rule::Union | Rule::Divide | Rule::Knife => false,
+            Rule::Union | Rule::Divide | Rule::Knife(_) | Rule::Show(..) => false,
             Rule::Cut(k) => *k != own || others().any(|x| x),
             Rule::Intersect => !others().all(|x| x),
             Rule::Xor => others().any(|x| x),
@@ -104,16 +112,30 @@ impl Rule {
     }
 }
 /// Esegue l'operazione. `None`: non resta niente.
-pub fn overlay(l: &[Layer], rule: &Rule) -> Option<Network> {
+pub fn overlay(l: &[Layer], rule: &Rule) -> Option<Network> { overlay_at(l, rule, 1.) }
+/// Come `overlay`, controllando che l'area sia quella attesa: con linee quasi una sull'altra la distanza sotto cui
+/// due punti sono lo stesso può creare o perdere una zona, e allora si riprova con una diversa. Falso: nessuna va bene.
+pub fn overlay_sure(l: &[Layer], rule: &Rule, area: f64) -> Option<(Network, bool)> {
+    let mut best: Option<(f64, Network)> = None;
+    for k in [1., 0.1, 6., 0.01, 30.] {
+        let Some(n) = overlay_at(l, rule, k) else { continue };
+        let got: f64 = n.faces.iter().filter_map(|f| { let p = geom::to_poly(&n.face_path(f), true); rule.label(l, geom::interior(&p)?)?; Some(geom::poly_area(&p).abs()) }).sum();
+        let off = (got - area).abs();
+        if off <= area * 0.004 + 0.5 { return Some((n, true)) }
+        if best.as_ref().is_none_or(|b| off < b.0) { best = Some((off, n)) }
+    }
+    best.map(|b| (b.1, false))
+}
+fn overlay_at(l: &[Layer], rule: &Rule, k: f64) -> Option<Network> {
     let owner: Vec<usize> = l.iter().enumerate().flat_map(|(i, l)| l.curves.iter().map(move |_| i)).collect();
     let curves: Vec<CubicBez> = l.iter().flat_map(|l| l.curves.iter().copied()).collect();
-    let eps = geom::net_eps(&curves.iter().flat_map(|c| { let b = c.bounding_box(); [b.origin(), Point::new(b.x1, b.y1)] }).collect::<Vec<_>>());
+    let eps = geom::net_eps(&curves.iter().flat_map(|c| { let b = c.bounding_box(); [b.origin(), Point::new(b.x1, b.y1)] }).collect::<Vec<_>>()) * k;
     let (mut net, from) = geom::arrange(&curves, eps);
     // per ogni zona dell'intreccio: un punto dentro e chi le dà il colore
     let zones: Vec<Option<(Point, Option<Label>)>> = geom::net_faces(&net, eps).iter().map(|f| { let q = geom::interior(&geom::to_poly(&net.face_path(f), true))?; Some((q, rule.label(l, q))) }).collect();
     let mut side = vec![[None::<usize>; 2]; net.edges.len()];
     for (i, f) in geom::net_faces(&net, eps).iter().enumerate() { for &(e, r) in f.cycles.iter().flatten() { side[e][r as usize] = Some(i) } }
-    let paint = |x: Label| match rule { Rule::Build(_, p, _) if x.0 == MASK => p.clone(), _ => l[x.0].zones[x.1].2.clone() };
+    let paint = |x: Label| match rule { Rule::Build(_, p, _) if x.0 == MASK => p.clone(), Rule::Show(_, p) => p[x.1].clone(), _ => l[x.0].zones[x.1].2.clone() };
     let keep: Vec<bool> = side.iter().zip(&from).map(|(s, f)| {
         let own = owner[f.0];
         let z = s.map(|s| s.and_then(|s| zones[s].as_ref()));
@@ -125,7 +147,7 @@ pub fn overlay(l: &[Layer], rule: &Rule) -> Option<Network> {
                 (0..2).any(|k| !gone[k] && (there[k] || there == [false; 2]))
             },
             [Some(a), Some(b)] => match rule {
-                Rule::Knife if own == 1 => s[0] != s[1],
+                Rule::Knife(open) if own == 1 => *open || s[0] != s[1],
                 Rule::Divide if s[0] != s[1] => {
                     // le sovrapposizioni restano divise anche se il colore che si vede è lo stesso
                     let who = |z: Option<&(Point, Option<Label>)>| z.map(|z| l.iter().map(|l| l.zone(z.0, true)).collect::<Vec<_>>());
@@ -164,6 +186,7 @@ pub fn overlay(l: &[Layer], rule: &Rule) -> Option<Network> {
     for f in &mut net.faces { f.paint = geom::interior(&geom::to_poly(&geom_path(&net.verts, &net.edges, f), true)).and_then(|q| rule.label(l, q)).and_then(paint) }
     Some(net)
 }
+pub fn straight(c: &CubicBez) -> bool { crate::net::straight(c) }
 fn geom_path(v: &[Point], e: &[NetEdge], f: &NetFace) -> BezPath { Network { verts: v.to_vec(), edges: e.to_vec(), faces: vec![] }.face_path(f) }
 
 pub fn is_net(d: &Doc, id: Id) -> bool { d.node(id).is_some_and(|n| matches!(n.kind, Kind::Net(_))) }
@@ -202,7 +225,7 @@ pub fn erase(d: &mut Doc, id: Id, cut: &BezPath) -> bool {
 /// Divide le regioni lungo una linea. I due pezzi condividono il bordo nuovo.
 pub fn knife(d: &mut Doc, id: Id, a: Point, b: Point) {
     let to = d.world(id).inverse();
-    if let Some(n) = Layer::of(d, id, to) { let _ = put(d, id, overlay(&[n, Layer::line(to * a, to * b)], &Rule::Knife)); }
+    if let Some(n) = Layer::of(d, id, to) { let _ = put(d, id, overlay(&[n, Layer::line(to * a, to * b)], &Rule::Knife(false))); }
 }
 /// Toglie da ogni oggetto ciò che è coperto da quelli sopra; le reti restano reti.
 pub fn trim(d: &mut Doc, ids: &[Id]) -> Result<Vec<Id>, String> {
@@ -400,19 +423,18 @@ mod tests {
     fn eraser_knife_and_everything_above() {
         // coltello: tre regioni attraversate diventano di più e restano attaccate; un taglio a metà non conta
         let (mut d, n, _) = doc(pair(), vec![]);
-        let band = |a: Point, b: Point| { let mut l = BezPath::new(); l.move_to(a); l.line_to(b); geom::kstroke_of(&l, &kurbo::Stroke::new(0.02), 0.01) };
         let (a, b) = (Point::new(-10., 50.), Point::new(150., 50.));
-        assert_eq!(ops::cut(&mut d, &[n], &band(a, b), Some((a, b))), vec![n]);
+        assert_eq!(crate::knife::slice(&mut d, &[n], a, b), Some(vec![n]));
         sound(&d, n);
         assert_eq!((net(&d, n).faces.len(), by(&d, n, 1), by(&d, n, 2)), (3, 10000, 10000));
         assert_eq!(net(&d, n).verts.len(), 8);
         // gomma: come una sottrazione; se non resta niente l'oggetto sparisce
         let (mut d, n, _) = doc(pair(), vec![]);
         let b = Rect::new(90., -10., 110., 50.).to_path(0.1);
-        assert_eq!(ops::cut(&mut d, &[], &b, None), vec![n]);
+        assert_eq!(ops::cut(&mut d, &[], &b), vec![n]);
         sound(&d, n);
         assert_eq!((by(&d, n, 1), by(&d, n, 2), shared(net(&d, n))), (9500, 9500, 1));
-        assert!(ops::cut(&mut d, &[n], &Rect::new(-10., -10., 900., 900.).to_path(0.1), None).is_empty() && d.node(n).is_none());
+        assert!(ops::cut(&mut d, &[n], &Rect::new(-10., -10., 900., 900.).to_path(0.1)).is_empty() && d.node(n).is_none());
         // ciò che sta sopra
         let up = || vec![quad(-20., 40., 40., 20., 5), quad(190., 40., 40., 20., 6), quad(600., 0., 10., 10., 7)];
         let (mut d, n, v) = doc(pair(), up());

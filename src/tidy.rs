@@ -16,6 +16,8 @@ pub struct Opts {
     pub axes: bool,
     pub parallel: bool,
     pub context: bool,
+    /// ricostruisce il disegno con linee, archi e simmetrie
+    pub standard: bool,
     /// scarto dalla figura regolare, in percentuale del raggio
     pub off: f64,
     /// gradi
@@ -23,13 +25,13 @@ pub struct Opts {
     /// distanza dai bordi delle altre figure, in unità del documento
     pub dist: f64,
 }
-impl Default for Opts { fn default() -> Self { Opts { nodes: true, shapes: true, axes: true, parallel: true, context: true, off: 6., angle: 3., dist: 2. } } }
+impl Default for Opts { fn default() -> Self { Opts { nodes: true, shapes: true, axes: true, parallel: true, context: true, standard: false, off: 6., angle: 3., dist: 2. } } }
 impl Opts {
-    fn write(&self) -> String { format!("{} {} {} {} {} {} {} {}", self.nodes as u8, self.shapes as u8, self.axes as u8, self.parallel as u8, self.context as u8, self.off, self.angle, self.dist) }
+    fn write(&self) -> String { format!("{} {} {} {} {} {} {} {} {}", self.nodes as u8, self.shapes as u8, self.axes as u8, self.parallel as u8, self.context as u8, self.off, self.angle, self.dist, self.standard as u8) }
     fn read(s: &str) -> Option<Opts> {
         let v: Vec<f64> = s.split(' ').filter_map(|v| v.parse().ok()).filter(|v: &f64| v.is_finite()).collect();
         let on = |i: usize| v[i] != 0.;
-        (v.len() == 8).then(|| Opts { nodes: on(0), shapes: on(1), axes: on(2), parallel: on(3), context: on(4), off: v[5].clamp(0.5, 20.), angle: v[6].clamp(0.1, 15.), dist: v[7].clamp(0.01, 100.) })
+        (v.len() == 8 || v.len() == 9).then(|| Opts { nodes: on(0), shapes: on(1), axes: on(2), parallel: on(3), context: on(4), standard: v.len() > 8 && on(8), off: v[5].clamp(0.5, 20.), angle: v[6].clamp(0.1, 15.), dist: v[7].clamp(0.01, 100.) })
     }
 }
 /// Cosa è cambiato.
@@ -42,16 +44,19 @@ pub struct Report {
     pub axes: usize,
     pub parallel: usize,
     pub points: Vec<Move>,
+    /// contorni ricostruiti, assi di simmetria e rotazioni trovate
+    pub standard: (usize, usize, usize),
 }
 impl Report {
-    pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.shapes.is_empty() && self.axes + self.parallel == 0 && self.points.is_empty() }
+    pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.shapes.is_empty() && self.axes + self.parallel + self.standard.0 == 0 && self.points.is_empty() }
     pub fn text(&self) -> String {
         let n = |k: &str, n: usize| (n > 0).then(|| trf(k, &[n.to_string()]));
         // «esagono regolare, cerchio × 5»
         let mut k: Vec<(&str, usize)> = vec![];
         for s in &self.shapes { match k.iter_mut().find(|k| k.0 == *s) { Some(k) => k.1 += 1, None => k.push((s, 1)) } }
         let shapes = k.iter().map(|(s, n)| if *n > 1 { format!("{} × {n}", tr(s)) } else { tr(s).to_string() }).collect::<Vec<_>>().join(", ");
-        [(!shapes.is_empty()).then_some(shapes), n("ui.tidy_nodes_n", self.nodes.len()), n("ui.tidy_axes_n", self.axes), n("ui.tidy_parallel_n", self.parallel), n("ui.tidy_context_n", self.points.len())]
+        let std = (self.standard.0 > 0).then(|| tr("ui.tidy_standard_done").to_string());
+        [std, n("ui.tidy_mirror_n", self.standard.1), n("ui.tidy_turns_n", if self.standard.2 > 1 { self.standard.2 } else { 0 }), (!shapes.is_empty()).then_some(shapes), n("ui.tidy_nodes_n", self.nodes.len()), n("ui.tidy_axes_n", self.axes), n("ui.tidy_parallel_n", self.parallel), n("ui.tidy_context_n", self.points.len())]
             .into_iter().flatten().collect::<Vec<_>>().join("  ·  ")
     }
 }
@@ -624,11 +629,58 @@ pub fn tidy(d: &mut Doc, id: Id, o: &Opts) -> Result<Report, &'static str> {
     Ok(r)
 }
 
+/// Figure che formano un disegno solo con `id`: quelle selezionate insieme, o il gruppo in cui si trova.
+fn team(d: &Doc, id: Id, sel: &[Id]) -> Vec<Id> {
+    fn leaves(d: &Doc, n: &Node, o: &mut Vec<Id>) {
+        if !n.visible || n.locked { return }
+        match n.children() { Some(c) => c.iter().for_each(|c| leaves(d, c, o)), None => o.push(n.id) }
+    }
+    let all = |i: Id| { let mut o = vec![]; if let Some(n) = d.node(i) { leaves(d, n, &mut o) } o };
+    let picked: Vec<Id> = sel.iter().flat_map(|i| all(*i)).collect();
+    if picked.len() > 1 && picked.contains(&id) { return picked }
+    // il gruppo più esterno, senza arrivare al livello
+    let (mut top, mut at) = (id, id);
+    while let Some(p) = d.parent(at) { if d.layers.iter().any(|l| l.id == p) { break } at = p; if d.node(p).is_some_and(|n| n.children().is_some()) { top = p } }
+    let v = all(top);
+    if v.contains(&id) { v } else { vec![id] }
+}
+/// Ricostruisce insieme i tracciati di un disegno. `None` se non c'è niente da cambiare.
+fn standardize(d: &mut Doc, ids: &[Id]) -> Option<Report> {
+    let bound = |i: Id| d.constraints.iter().any(|c| c.kind.refs().iter().any(|p| p.node == i));
+    let (mut subs, mut who) = (vec![], vec![]);
+    for i in ids {
+        let Ok(n) = flush::fit_for(d, *i) else { continue };
+        let (Kind::Path(s), false) = (&n.kind, bound(*i)) else { continue };
+        let w = d.world(*i);
+        for (k, s) in s.iter().enumerate() { let mut s = s.clone(); s.transform(w); subs.push(s); who.push((*i, k)) }
+    }
+    let done = crate::standard::standard(&subs)?;
+    let mut r = Report { standard: (0, done.axes, done.turns), ..Default::default() };
+    for ((i, k), s) in who.into_iter().zip(done.subs) { if let Some(mut s) = s {
+        s.transform(d.world(i).inverse());
+        d.edit(i, |n| if let Kind::Path(v) = &mut n.kind { v[k] = s });
+        r.standard.0 += 1;
+    } }
+    Some(r)
+}
+/// Quello che fa un clic: il disegno intero se si chiede di standardizzare, altrimenti la sola figura. Dice anche quali figure ha cambiato.
+pub fn tidy_at(d: &mut Doc, id: Id, sel: &[Id], o: &Opts) -> Result<(Report, Vec<Id>), &'static str> {
+    let ids = team(d, id, sel);
+    for i in &ids { if d.node(*i).is_some_and(|n| ops::seal(&mut n.clone(), false)) { d.edit(*i, |n| drop(ops::seal(n, false))); } }
+    if o.standard {
+        flush::fit_for(d, id)?;
+        if let Some(r) = standardize(d, &ids) { return Ok((r, ids)) }
+        // un tracciato già ricostruito non va toccato dalle altre correzioni, che ne sposterebbero i nodi
+        if matches!(d.node(id).map(|n| &n.kind), Some(Kind::Path(s)) if s.iter().any(|s| s.closed)) { return Ok((Report::default(), vec![id])) }
+    }
+    Ok((tidy(d, id, o)?, vec![id]))
+}
+
 /// Ultima figura esaminata con il puntatore sopra.
 #[derive(Default)]
 pub struct TidyState {
     pub opts: Opts,
-    key: Option<(Id, Id, u64, Opts)>,
+    key: Option<(Id, Id, u64, Opts, Vec<Id>)>,
     found: Option<Result<(Report, BezPath), &'static str>>,
 }
 impl TidyState { pub fn new() -> Self { TidyState { opts: setting("tidy").and_then(|s| Opts::read(&s)).unwrap_or_default(), ..Default::default() } } }
@@ -637,6 +689,8 @@ impl App {
         let was = self.cv.tidy.opts;
         let o = &mut self.cv.tidy.opts;
         let num = |ui: &mut egui::Ui, v: &mut f64, r: std::ops::RangeInclusive<f64>, step: f64, unit: &str, on: bool, hint: &str| { ui.add_enabled(on, egui::DragValue::new(v).range(r).speed(step).suffix(unit).max_decimals(2)).on_hover_text(tr(hint)); };
+        ui.checkbox(&mut o.standard, tr("ui.tidy_standard")).on_hover_text(tr("ui.tidy_standard_hint"));
+        ui.separator();
         ui.checkbox(&mut o.nodes, tr("ui.tidy_nodes")).on_hover_text(tr("ui.tidy_nodes_hint"));
         ui.separator();
         ui.checkbox(&mut o.shapes, tr("ui.tidy_shapes")).on_hover_text(tr("ui.tidy_shapes_hint"));
@@ -651,17 +705,17 @@ impl App {
         if *o != was { set_setting("tidy", &o.write()) }
     }
     pub fn tidy_over(&mut self, id: Option<Id>) {
-        let key = id.map(|i| (self.t().uid, i, self.t().rev, self.cv.tidy.opts));
+        let key = id.map(|i| (self.t().uid, i, self.t().rev, self.cv.tidy.opts, self.t().sel.clone()));
         if self.cv.tidy.key == key { return }
         let found = id.map(|i| {
             let mut d = self.t().doc.clone();
-            tidy(&mut d, i, &self.cv.tidy.opts).map(|r| (r, ops::doc_path(&d, i).unwrap_or_default()))
+            tidy_at(&mut d, i, &self.t().sel, &self.cv.tidy.opts).map(|(r, v)| (r, v.iter().filter_map(|i| ops::doc_path(&d, *i)).flat_map(|b| b.elements().to_vec()).collect()))
         });
         (self.cv.tidy.key, self.cv.tidy.found) = (key, found);
     }
     /// Figura sotto il puntatore, con cosa farebbe un clic e come diventerebbe.
     pub fn tidy_info(&self) -> Option<(Id, String, Option<(&Report, &BezPath)>)> {
-        let id = self.cv.tidy.key?.1;
+        let id = self.cv.tidy.key.as_ref()?.1;
         Some(match self.cv.tidy.found.as_ref()? {
             Err(e) => (id, tr(e).into(), None),
             Ok((r, _)) if r.is_empty() => (id, tr("ui.tidy_nothing").into(), None),
@@ -670,15 +724,18 @@ impl App {
     }
     pub fn tidy_click(&mut self, id: Id) {
         let mut d = self.t().doc.clone();
-        match tidy(&mut d, id, &self.cv.tidy.opts) {
-            Ok(r) if r.is_empty() => self.say(tr("ui.tidy_nothing")),
-            Ok(r) => {
+        let mut all = vec![id];
+        match tidy_at(&mut d, id, &self.t().sel, &self.cv.tidy.opts) {
+            Ok((r, _)) if r.is_empty() => self.say(tr("ui.tidy_nothing")),
+            Ok((r, v)) => {
+                all = v;
                 self.change(tr("tool.tidy"), |x| *x = d);
                 self.say(trf("ui.tidy_done", &[r.text()]));
             }
             Err(e) => self.say(tr(e)),
         }
-        self.tab().sel = vec![id];
+        // chi ha scelto più figure per trattarle insieme le ritrova scelte
+        if all.len() > 1 || !self.t().sel.contains(&id) || !self.cv.tidy.opts.standard { if all.len() == 1 || !self.t().sel.iter().any(|i| all.contains(i)) { self.tab().sel = all } }
         self.tab().nsel.clear();
         self.pn.item = None;
     }
@@ -688,6 +745,24 @@ impl App {
 mod tests {
     use super::*;
     use crate::geom;
+    /// Icone scritte senza chiudere i contorni: pieni, ma per il file sono linee aperte.
+    #[test]
+    fn outlines_left_open_in_the_file() {
+        let b = BezPath::from_svg("M100 50C100 78 77 99 50 100C22 100 1 78 0 50C0 22 23 0 50 1C78 0 99 22 100 50M70 50C70 38 62 31 50 30C39 30 30 39 31 50C30 61 38 70 50 70C61 69 70 62 70 50").unwrap();
+        let mut d = Doc::new(200., 200.);
+        let l = d.layers[0].id;
+        let id = ops::add(&mut d, l, node(Kind::Path(bez_to_subs(&b))));
+        let (r, _) = tidy_at(&mut d, id, &[], &Opts { standard: true, ..Default::default() }).unwrap();
+        assert_eq!(r.standard.0, 2);
+        let Kind::Path(s) = &d.node(id).unwrap().kind else { panic!() };
+        assert!(s.iter().all(|s| s.closed && s.nodes.len() == 4));
+        // con un contorno disegnato, due capi lontani restano due capi
+        let mut n = node(Kind::Path(bez_to_subs(&BezPath::from_svg("M0 0H50V50").unwrap())));
+        n.style.push(AppItem::stroke(Stroke::new(Color::black(), 2.)));
+        assert!(!ops::seal(&mut n, false));
+        n.style.pop();
+        assert!(!ops::seal(&mut n.clone(), true) && ops::seal(&mut n, false));
+    }
     fn st() -> Style { vec![AppItem::fill(Paint::Solid(Color::black()))] }
     fn node(k: Kind) -> Node { Node::new("n", k, st()) }
     fn poly(p: &[(f64, f64)]) -> Node { node(Kind::Path(vec![SubPath { nodes: p.iter().map(|p| PNode::corner((*p).into())).collect(), closed: true }])) }
@@ -697,7 +772,7 @@ mod tests {
         let ids = v.into_iter().map(|n| ops::add(&mut d, l, n)).collect();
         (d, ids)
     }
-    const NONE: Opts = Opts { nodes: false, shapes: false, axes: false, parallel: false, context: false, off: 6., angle: 3., dist: 2. };
+    const NONE: Opts = Opts { nodes: false, shapes: false, axes: false, parallel: false, context: false, standard: false, off: 6., angle: 3., dist: 2. };
     fn run(n: Node, o: Opts) -> (Report, Node) {
         let (mut d, v) = doc(vec![n]);
         let r = tidy(&mut d, v[0], &o).unwrap();
@@ -971,5 +1046,33 @@ mod tests {
         let (mut d, v) = doc(vec![crate::demo::text("ciao", 0., 0., 20., 400, Color::black())]);
         assert_eq!(tidy(&mut d, v[0], &all), Err(flush::SHAPE));
         assert_eq!(Opts::read(&Opts { off: 7.5, axes: false, ..all }.write()), Some(Opts { off: 7.5, axes: false, ..all }));
+    }
+    #[test]
+    fn standard_takes_the_whole_drawing() {
+        // un occhio in tre tracciati separati, disegnati un po' storti
+        let eye = || ["M30 203C110 90 285 95 370 199C290 310 105 305 30 203Z", "M122 198C126 148 160 124 201 123C250 126 274 155 277 203C272 245 243 276 199 274C152 276 126 248 122 198Z", "M166 199C168 180 183 167 199 165C220 167 233 182 235 202C231 221 217 233 198 234C180 233 168 219 166 199Z"].map(|d| node(Kind::Path(bez_to_subs(&BezPath::from_svg(d).unwrap()))));
+        let o = Opts { standard: true, ..Default::default() };
+        let line = node(Kind::Path(bez_to_subs(&BezPath::from_svg("M900 900L950 910").unwrap())));
+        let (mut d, v) = doc(eye().into_iter().chain([line]).collect());
+        let was = d.node(v[3]).unwrap().clone();
+        // senza sceglierli insieme cambia solo quello cliccato
+        let (r, ids) = tidy_at(&mut d.clone(), v[1], &[], &o).unwrap();
+        assert!(ids == [v[1]] && r.standard.0 == 1);
+        let mut a = d.clone();
+        let (r, ids) = tidy_at(&mut a, v[1], &v, &o).unwrap();
+        assert_eq!((r.standard, ids.len()), ((3, 2, 2), 4), "{}", r.text());
+        let mid = |d: &Doc, i: usize| ops::world_bounds(d, v[i]).unwrap().center();
+        assert!((mid(&a, 0) - mid(&a, 1)).hypot() < 1e-6 && (mid(&a, 1) - mid(&a, 2)).hypot() < 1e-6);
+        assert_eq!(a.node(v[3]).unwrap().kind, was.kind);
+        // in un gruppo, anche spostato e ingrandito, basta cliccarne uno
+        let g = ops::group(&mut d, &v[..3], false).unwrap();
+        ops::transform(&mut d, &[g], Affine::translate((50., 20.)) * Affine::scale(2.));
+        let (r, ids) = tidy_at(&mut d, v[2], &[], &o).unwrap();
+        assert_eq!((r.standard, ids.len()), ((3, 2, 2), 3));
+        assert!((mid(&d, 0) - mid(&d, 2)).hypot() < 1e-6 && (mid(&d, 0) - Point::new(450., 420.)).hypot() < 8.);
+        assert!(tidy_at(&mut d, v[2], &[], &o).unwrap().0.is_empty());
+        // le impostazioni salvate prima di questa casella si leggono ancora
+        assert_eq!(Opts::read("1 1 1 1 1 6 3 2"), Some(Opts::default()));
+        assert_eq!(Opts::read(&o.write()), Some(o));
     }
 }

@@ -4,8 +4,8 @@ mod app; mod canvas; mod color; mod constraints; mod decorate; mod demo; mod dia
 mod nodes; mod ops; mod page; mod panels; mod pdf; mod raster; mod scene; mod sheet; mod svg_fx;
 mod svg_in; mod svg_out; #[cfg(test)] mod svg_test; mod text; mod update; mod vcs; #[cfg(test)] mod wild_test; mod video; mod flush; mod rows;
 mod thumbs;
-mod netops;
-mod tidy; mod chart; mod pattern; mod pen; mod richtext;
+mod clip; mod recent; mod knife; mod magnet; mod netops; mod netmorph; mod persp; mod blob; #[cfg(test)] mod blend_test;
+mod tidy; mod standard; mod chart; mod pattern; mod pen; mod richtext;
 use crate::i18n::{tr, trf};
 
 fn export(out: &str, input: &str) -> Result<(), String> {

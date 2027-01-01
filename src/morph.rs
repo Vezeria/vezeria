@@ -2,7 +2,8 @@
 //! aggiungendo quelli mancanti, poi ogni nodo cambia posizione e colore.
 use crate::geom::{self, Edge};
 use crate::model::*;
-use kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, PathSeg, Point, Rect, Shape, Vec2};
+use crate::netmorph::{self, Hole, NetMorph};
+use kurbo::{Affine, BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Point, Rect, Shape, Vec2};
 
 // ---------- Contorni ----------
 /// Due tracciati con gli stessi tratti, uno per uno.
@@ -11,7 +12,61 @@ enum Part {
     /// tracciati enormi o di natura diversa: punti a distanza uguale
     Points(BezPath, BezPath),
 }
-pub struct Morph(Vec<Part>);
+pub struct Morph(Way);
+enum Way {
+    Flat(Vec<Part>),
+    /// sagome piene, ognuna coi suoi buchi; vero se alcune finiscono una sull'altra e vanno fuse
+    Solid(Vec<(Part, Vec<Hole>)>, bool),
+    /// un numero diverso di pezzi: una massa che si divide o si riunisce
+    Split(Box<netmorph::Split>),
+}
+/// Sagome di un tracciato chiuso: contorno e buchi, tutti nello stesso verso. `None`: ci sono parti aperte.
+fn solids(b: &BezPath, evenodd: bool) -> Option<Vec<(Vec<PathSeg>, Vec<Vec<PathSeg>>)>> {
+    let s = subs(b);
+    if s.iter().any(|s| !s.1) || s.is_empty() || s.len() > 200 { return None }
+    let s: Vec<Vec<PathSeg>> = s.into_iter().map(|(v, _)| if path(&v, true).area() < 0. { v.iter().rev().map(|s| s.reverse()).collect() } else { v }).collect();
+    let all: BezPath = b.clone();
+    let p: Vec<BezPath> = s.iter().map(|v| path(v, true)).collect();
+    let r: Vec<Rect> = p.iter().map(|p| p.bounding_box()).collect();
+    let area: Vec<f64> = p.iter().map(|p| p.area()).collect();
+    // un buco è vuoto appena dentro il suo contorno
+    let hole: Vec<bool> = s.iter().enumerate().map(|(i, v)| {
+        if s.len() == 1 { return false }
+        let l = v.iter().max_by(|a, b| a.arclen(1e-2).total_cmp(&b.arclen(1e-2))).unwrap();
+        let d = l.eval(0.51) - l.eval(0.49);
+        let q = l.eval(0.5) + Vec2::new(-d.y, d.x) / d.hypot().max(1e-12) * (r[i].width().max(r[i].height()) * 1e-4);
+        let w = all.winding(q);
+        if evenodd { w % 2 == 0 } else { w == 0 }
+    }).collect();
+    let mut o: Vec<(usize, Vec<PathSeg>, Vec<Vec<PathSeg>>)> = (0..s.len()).filter(|i| !hole[*i]).map(|i| (i, s[i].clone(), vec![])).collect();
+    for i in (0..s.len()).filter(|i| hole[*i]) {
+        let q = s[i][0].eval(0.5);
+        let Some(k) = (0..o.len()).filter(|k| area[o[*k].0] > area[i] && p[o[*k].0].winding(q) != 0).min_by(|x, y| area[o[*x].0].total_cmp(&area[o[*y].0])) else { return None };
+        o[k].2.push(s[i].clone());
+    }
+    Some(o.into_iter().map(|o| (o.1, o.2)).collect())
+}
+/// Apre un contorno chiuso in un suo nodo, col verso che lo avvicina di più a `to`.
+fn cut_like(v: &[PathSeg], to: &[PathSeg]) -> Vec<PathSeg> {
+    let mut v = v.to_vec();
+    let gap = Line::new(v.last().unwrap().end(), v[0].start());
+    if (gap.p0 - gap.p1).hypot() > 1e-9 { v.push(PathSeg::Line(gap)) }
+    let line = |v: &[PathSeg]| -> Vec<Vec2> {
+        let s = Side::new(v, false);
+        let r = path(v, false).bounding_box();
+        let k = 2. / r.width().hypot(r.height()).max(1e-9);
+        (0..=32).map(|i| (s.e.at(s.e.param(i as f64 / 32. * s.total)).0 - r.center()) * k).collect()
+    };
+    let goal = line(to);
+    let back: Vec<PathSeg> = v.iter().rev().map(|s| s.reverse()).collect();
+    let step = (v.len() / 100).max(1);
+    [v, back].iter().flat_map(|w| (0..w.len()).step_by(step).map(|i| [&w[i..], &w[..i]].concat()))
+        .map(|w| (line(&w).iter().zip(&goal).map(|(a, b)| (*a - *b).hypot2()).sum::<f64>(), w)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1
+}
+fn part(x: &[PathSeg], y: &[PathSeg], closed: bool) -> Part {
+    if x.len().max(y.len()) > 400 { return Part::Points(path(x, closed), path(y, closed)) }
+    Part::Curves(pair(x, y, closed), closed)
+}
 fn subs(b: &BezPath) -> Vec<(Vec<PathSeg>, bool)> {
     bez_to_subs(b).iter().filter_map(|s| {
         let v: Vec<PathSeg> = s.bez().segments().filter(|s| { let r = s.bounding_box(); r.width().max(r.height()) > 1e-9 }).collect();
@@ -24,30 +79,73 @@ fn path(v: &[PathSeg], closed: bool) -> BezPath {
     b
 }
 impl Morph {
-    pub fn new(a: &BezPath, b: &BezPath) -> Morph {
+    pub fn new(a: &BezPath, b: &BezPath) -> Morph { Morph::filled(a, b, false, false) }
+    /// Senza contorno da disegnare un tracciato aperto è uguale a uno chiuso, e si trasforma molto meglio.
+    fn shut(b: &BezPath) -> BezPath { subs(b).iter().flat_map(|(v, _)| path(v, true).elements().to_vec()).collect() }
+    /// Come `new`, sapendo quale regola riempie i due tracciati: da lì dipende cosa è un buco.
+    pub fn filled(a: &BezPath, b: &BezPath, ea: bool, eb: bool) -> Morph {
         let (sa, sb) = (subs(a), subs(b));
-        if sa.is_empty() || sb.is_empty() { return Morph(vec![Part::Points(a.clone(), b.clone())]) }
-        Morph((0..sa.len().max(sb.len())).map(|i| {
+        if sa.is_empty() || sb.is_empty() { return Morph(Way::Flat(vec![Part::Points(a.clone(), b.clone())])) }
+        if let (Some(x), Some(y)) = (solids(a, ea), solids(b, eb)) {
+            if x.len() != y.len() { return Morph(Way::Split(Box::new(netmorph::Split::new(&x, &y)))) }
+            let place = |v: &[(Vec<PathSeg>, Vec<Vec<PathSeg>>)], r: Rect| v.iter().map(|i| { let q = path(&i.0, true).bounding_box(); (Vec2::new((q.center().x - r.x0) / r.width().max(1e-9), (q.center().y - r.y0) / r.height().max(1e-9)), (q.area() / r.area().max(1e-9)).sqrt()) }).collect::<Vec<_>>();
+            let (pa, pb) = (place(&x, a.bounding_box()), place(&y, b.bounding_box()));
+            let v = netmorph::assign(x.len(), y.len(), |i, j| (pa[i].0 - pb[j].0).hypot2() + (pa[i].1 - pb[j].1).powi(2) * 0.5);
+            let mut many = v.len() > x.len().min(y.len());
+            return Morph(Way::Solid(v.into_iter().map(|(i, j)| {
+                let p = part(&x[i].0, &y[j].0, true);
+                if x[i].1.is_empty() && y[j].1.is_empty() { return (p, vec![]) }
+                let rim = if let Part::Curves(v, _) = &p { v.clone() } else { vec![(PathSeg::Line(Line::new(x[i].0[0].start(), x[i].0[0].end())), PathSeg::Line(Line::new(y[j].0[0].start(), y[j].0[0].end())))] };
+                let (h, m) = netmorph::holes(&x[i].1, &y[j].1, &rim);
+                many |= m;
+                (p, h)
+            }).collect(), many));
+        }
+        Morph(Way::Flat((0..sa.len().max(sb.len())).map(|i| {
             let (x, y) = (&sa[i.min(sa.len() - 1)], &sb[i.min(sb.len() - 1)]);
-            if x.1 != y.1 || x.0.len().max(y.0.len()) > 400 { return Part::Points(path(&x.0, x.1), path(&y.0, y.1)) }
-            Part::Curves(pair(&x.0, &y.0, x.1), x.1)
-        }).collect())
+            // uno aperto e uno chiuso: quello chiuso si taglia nel nodo che lo fa somigliare di più all'altro
+            if x.1 != y.1 {
+                let (p, q) = if x.1 { (cut_like(&x.0, &y.0), y.0.clone()) } else { (x.0.clone(), cut_like(&y.0, &x.0)) };
+                return part(&p, &q, false);
+            }
+            part(&x.0, &y.0, x.1)
+        }).collect()))
     }
     pub fn at(&self, t: f64) -> BezPath {
         let mut o = BezPath::new();
-        for p in &self.0 {
-            match p {
-                Part::Points(a, b) => o.extend(geom::morph(a, b, t).elements().iter().copied()),
-                Part::Curves(v, closed) => {
-                    for (i, (a, b)) in v.iter().enumerate() {
-                        if i == 0 { o.move_to(a.start().lerp(b.start(), t)) }
-                        if let (PathSeg::Line(a), PathSeg::Line(b)) = (a, b) { o.line_to(a.p1.lerp(b.p1, t)) } else {
-                            let (a, b) = (thirds(a), thirds(b));
-                            o.push(PathEl::CurveTo(a.p1.lerp(b.p1, t), a.p2.lerp(b.p2, t), a.p3.lerp(b.p3, t)));
-                        }
-                    }
-                    if *closed { o.close_path() }
+        match &self.0 {
+            Way::Split(s) => return s.at(t),
+            Way::Flat(v) => for p in v { o.extend(p.at(t).elements().iter().copied()) },
+            Way::Solid(v, many) => {
+                let v: Vec<(BezPath, Vec<BezPath>)> = v.iter().map(|(p, h)| (p.at(t), h.iter().filter_map(|h| h.at(t)).collect())).collect();
+                if *many {
+                    if let Some(b) = netmorph::fused(&v) { return b }
                 }
+                for (p, h) in v {
+                    let up = p.area() >= 0.;
+                    o.extend(p.elements().iter().copied());
+                    // i buchi girano al contrario: restano vuoti con tutte e due le regole di riempimento
+                    for h in h { o.extend((if (h.area() >= 0.) == up { h.reverse_subpaths() } else { h }).elements().iter().copied()) }
+                }
+            }
+        }
+        o
+    }
+}
+impl Part {
+    fn at(&self, t: f64) -> BezPath {
+        let mut o = BezPath::new();
+        match self {
+            Part::Points(a, b) => return geom::morph(a, b, t),
+            Part::Curves(v, closed) => {
+                for (i, (a, b)) in v.iter().enumerate() {
+                    if i == 0 { o.move_to(a.start().lerp(b.start(), t)) }
+                    if let (PathSeg::Line(a), PathSeg::Line(b)) = (a, b) { o.line_to(a.p1.lerp(b.p1, t)) } else {
+                        let (a, b) = (thirds(a), thirds(b));
+                        o.push(PathEl::CurveTo(a.p1.lerp(b.p1, t), a.p2.lerp(b.p2, t), a.p3.lerp(b.p3, t)));
+                    }
+                }
+                if *closed { o.close_path() }
             }
         }
         o
@@ -66,24 +164,72 @@ fn sharp(n: &Node) -> Option<(BezPath, Corners)> {
     r.r *= k;
     Some((n.xf * b, r))
 }
+/// Sagoma di un oggetto che può fare da estremo; di un grafo, tutto quello che produce.
+pub fn outline(doc: &Doc, n: &Node) -> Option<BezPath> {
+    let Kind::Graph(g) = &n.kind else { return crate::scene::node_path(doc, n) };
+    let b: BezPath = g.eval(&|id| crate::scene::obj_path(doc, id)).iter().flat_map(|i| i.path.elements().iter().copied()).collect();
+    (!b.elements().is_empty()).then_some(b)
+}
 /// Tutto ciò che serve per ricavare ogni passaggio fra due oggetti. `xf` di `a` e `b` porta a coordinate comuni.
-pub struct Between { m: Morph, round: Option<(f64, f64, Which)>, sa: Style, sb: Style, ra: Rect, rb: Rect }
+pub struct Between { m: Morph, /** se uno dei due è una rete, anche i passaggi lo sono */ net: Option<NetMorph>, round: Option<(f64, f64, Which)>, sa: Style, sb: Style, ra: Rect, rb: Rect }
 impl Between {
     pub fn new(doc: &Doc, a: &Node, b: &Node) -> Option<Between> {
-        let (pa, pb) = (a.xf * crate::scene::node_path(doc, a)?, b.xf * crate::scene::node_path(doc, b)?);
+        let (pa, pb) = (a.xf * outline(doc, a)?, b.xf * outline(doc, b)?);
         let (ra, rb) = (path_bbox(&pa), path_bbox(&pb));
         let (sa, sb) = (crate::ops::world_style(a, a.xf), crate::ops::world_style(b, b.xf));
         let mut round = None;
+        let bare = [&sa, &sb].iter().all(|s| !s.iter().any(|s| s.visible && matches!(s.look, Look::Stroke(_))));
+        let (pa, pb) = if bare { (Morph::shut(&pa), Morph::shut(&pb)) } else { (pa, pb) };
         let mut m = None;
+        let net = [a, b].iter().any(|n| matches!(n.kind, Kind::Net(_) | Kind::Graph(_))).then(|| {
+            let twins = [a, b].iter().all(|n| matches!(n.kind, Kind::Net(_)));
+            let mut m = NetMorph::new(netmorph::as_net(doc, a, &pa, &sa)?, netmorph::as_net(doc, b, &pb, &sb)?, twins)?;
+            if !twins { m.melt(matches!(b.kind, Kind::Net(_) | Kind::Graph(_)), ra, rb) }
+            Some(m)
+        }).flatten();
+        // senza riempimento un anello è comunque un anello
+        let eo = |s: &Style| s.iter().rev().find_map(|s| if let (true, Look::Fill { evenodd, .. }) = (s.visible, &s.look) { Some(*evenodd) } else { None }).unwrap_or(true);
+        let (ea, eb) = (eo(&sa), eo(&sb));
         if let (Some((x, p)), Some((y, q))) = (sharp(a), sharp(b)) {
             if (p.r > 0. || q.r > 0.) && (p.which == q.which || p.r == 0. || q.r == 0.) {
-                round = Some((p.r, q.r, if p.r > 0. { p.which } else { q.which }));
-                m = Some(Morph::new(&x, &y));
+                let k = Morph::filled(&x, &y, ea, eb);
+                // una massa che si divide non ha più quegli spigoli da arrotondare: si parte dalle forme già arrotondate
+                if !matches!(k.0, Way::Split(_)) {
+                    round = Some((p.r, q.r, if p.r > 0. { p.which } else { q.which }));
+                    m = Some(k);
+                }
             }
         }
-        Some(Between { m: m.unwrap_or_else(|| Morph::new(&pa, &pb)), round, sa, sb, ra, rb })
+        Some(Between { m: m.unwrap_or_else(|| Morph::filled(&pa, &pb, ea, eb)), net, round, sa, sb, ra, rb })
     }
-    pub fn at(&self, t: f64) -> (BezPath, Style) {
+    /// L'oggetto a metà strada: un tracciato, o una rete se si parte da una rete o ci si arriva.
+    pub fn node(&self, t: f64) -> Node {
+        let mut v = self.nodes(t);
+        if v.len() == 1 { v.pop().unwrap() } else { Node::group(crate::i18n::tr("ui.network"), v.into_iter().map(Into::into).collect(), false) }
+    }
+    /// Come `node`, con gli strati separati quando ce ne sono due.
+    pub fn nodes(&self, t: f64) -> Vec<Node> {
+        let shape = |b: &BezPath, s: Style| vec![Node::new(crate::i18n::tr("ui.path"), Kind::Path(bez_to_subs(b)), s)];
+        if let Some(net) = &self.net {
+            let mut s = style(&self.sa, &self.sb, t, self.ra, self.rb);
+            s.retain(|s| matches!(s.look, Look::Stroke(_)));
+            // confini sciolti: resta una forma sola, a meno che non ci siano linee da disegnarci sopra
+            if let (true, Some((b, p))) = (s.is_empty(), net.melted(t)) { return shape(&b, vec![AppItem::fill(p)]) }
+            if let Some(v) = net.split(t, self.ra, self.rb) {
+                let edge = (!s.is_empty()).then(|| (v[0].0.clone(), s));
+                return v.into_iter().map(|(b, p)| (b, p.map(AppItem::fill).into_iter().collect())).chain(edge).filter(|x| !x.1.is_empty()).flat_map(|(b, s)| shape(&b, s)).collect();
+            }
+            if let Some((n, top)) = net.at(t, self.ra, self.rb, !s.is_empty()) {
+                let one = |n: Network, s: Style| Node::new(crate::i18n::tr("ui.network"), Kind::Net(n), s);
+                return match top { None => vec![one(n, s)], Some(o) => vec![one(n, vec![]), one(o, s)] };
+            }
+        }
+        let (b, s) = self.at(t);
+        shape(&b, s)
+    }
+    #[cfg(test)]
+    pub fn net_dots(&self, back: bool) -> Paint { self.net.as_ref().unwrap().dots(back) }
+    fn at(&self, t: f64) -> (BezPath, Style) {
         let b = self.m.at(t);
         let b = match self.round { Some((p, q, w)) => geom::round_corners(&b, p + (q - p) * t, w), None => b };
         (b, style(&self.sa, &self.sb, t, self.ra, self.rb))
@@ -96,7 +242,7 @@ fn thirds(s: &PathSeg) -> CubicBez {
     }
 }
 /// Costo oltre il quale due nodi non si corrispondono: meglio aggiungerne uno dall'altra parte.
-const SKIP: f64 = 0.12;
+const SKIP: f64 = 0.2;
 struct Side { e: Edge, total: f64, /** frazione di lunghezza di ogni nodo */ u: Vec<f64>, /** nodi centrati e ridotti a misura comune */ q: Vec<Point> }
 impl Side {
     fn new(v: &[PathSeg], closed: bool) -> Side {
@@ -114,7 +260,7 @@ impl Side {
     fn unit(&self, u: f64) -> Point { self.e.at(self.e.param(u.rem_euclid(1.) * self.total)).0 }
 }
 fn turned(a: f64) -> f64 { (a + 0.5).rem_euclid(1.) - 0.5 }
-fn pair(a: &[PathSeg], b: &[PathSeg], closed: bool) -> Vec<(PathSeg, PathSeg)> {
+pub fn pair(a: &[PathSeg], b: &[PathSeg], closed: bool) -> Vec<(PathSeg, PathSeg)> {
     let mut b = b.to_vec();
     if closed {
         let area = |v: &[PathSeg]| path(v, true).area();
@@ -213,7 +359,7 @@ fn pair(a: &[PathSeg], b: &[PathSeg], closed: bool) -> Vec<(PathSeg, PathSeg)> {
 
 // ---------- Riempimenti ----------
 /// Colore di un riempimento in un punto.
-fn sample(p: &Paint, q: Point, size: f64) -> Color {
+pub fn sample(p: &Paint, q: Point, size: f64) -> Color {
     let mix = |v: &mut dyn Iterator<Item = (f64, &Color)>| {
         let (mut c, mut s) = (Color::black(), 0.);
         for (w, k) in v { s += w; c = if s == w { k.clone() } else { c.lerp(k, (w / s) as f32) } }
@@ -268,11 +414,11 @@ fn same_stops(a: &[Stop], b: &[Stop]) -> Vec<(f32, Color, Color)> {
     }).collect()
 }
 /// Trasformazione che porta un ingombro sull'altro.
-fn fit(from: Rect, to: Rect) -> Affine {
+pub fn fit(from: Rect, to: Rect) -> Affine {
     let k = |a: f64, b: f64| if a > 1e-9 { (b / a).max(1e-6) } else { 1. };
     Affine::translate(to.center().to_vec2()) * Affine::scale_non_uniform(k(from.width(), to.width()), k(from.height(), to.height())) * Affine::translate(-from.center().to_vec2())
 }
-fn size(r: Rect) -> f64 { r.width().max(r.height()).max(1e-6) }
+pub fn size(r: Rect) -> f64 { r.width().max(r.height()).max(1e-6) }
 /// Un gradiente descritto con punti liberi, sparsi lungo le sue fermate.
 fn points(p: &Paint, r: Rect) -> Vec<(Point, Color)> {
     match p {
@@ -380,6 +526,23 @@ pub fn paint(a: &Paint, b: &Paint, t: f64, ra: Rect, rb: Rect) -> Paint {
         _ => Paint::Freeform(same_points(&points(a, ra), &points(b, rb), a, b, ra, rb).into_iter().map(|(x, y)| (x.0.lerp(y.0, t), x.1.lerp(&y.1, k))).collect()),
     }
 }
+/// Gradienti di natura diversa, che non hanno un gradiente a metà strada.
+pub fn apart(a: &Paint, b: &Paint) -> bool {
+    use std::mem::discriminant as d;
+    match (a, b) {
+        (Paint::Solid(_) | Paint::Pattern { .. }, _) | (_, Paint::Solid(_) | Paint::Pattern { .. }) => false,
+        (Paint::Grad { kind: x, .. }, Paint::Grad { kind: y, .. }) => x != y && (*x == GradKind::Conic || *y == GradKind::Conic),
+        _ => d(a) != d(b),
+    }
+}
+/// Si danno il cambio: il secondo compare sopra il primo. Trasparenti, il primo intanto se ne va.
+pub fn relay(a: &Paint, b: &Paint, t: f64, ra: Rect, rb: Rect) -> (Paint, Paint) {
+    let num = |a: f64, b: f64| a + (b - a) * t;
+    let mid = Rect::new(num(ra.x0, rb.x0), num(ra.y0, rb.y0), num(ra.x1, rb.x1), num(ra.y1, rb.y1));
+    let full = |p: &Paint| { let mut p = p.clone(); p.colors_mut().iter().all(|c| c.a > 0.999) };
+    let put = |p: &Paint, r: Rect, k: f64| { let mut p = p.clone(); p.transform(fit(r, mid)); p.colors_mut().into_iter().for_each(|c| c.a *= k as f32); p };
+    (put(a, ra, if full(b) && full(a) { 1. } else { 1. - t }), put(b, rb, t))
+}
 /// Aspetto intermedio. `ra` e `rb` sono gli ingombri delle due forme, nelle stesse coordinate dei riempimenti.
 pub fn style(a: &Style, b: &Style, t: f64, ra: Rect, rb: Rect) -> Style {
     let split = |s: &Style| -> (Vec<AppItem>, Vec<AppItem>) { s.iter().filter(|s| s.visible).cloned().partition(|s| matches!(s.look, Look::Fill { .. })) };
@@ -402,7 +565,13 @@ pub fn style(a: &Style, b: &Style, t: f64, ra: Rect, rb: Rect) -> Style {
         if let (Look::Stroke(p), Look::Stroke(q), Look::Stroke(r)) = (&p.look, &q.look, &mut o.look) { r.width = p.width + (q.width - p.width) * t }
         o
     };
-    let zip = |a: &[AppItem], b: &[AppItem]| (0..a.len().max(b.len())).map(|i| one(a.get(i), b.get(i))).collect::<Vec<_>>();
+    let zip = |a: &[AppItem], b: &[AppItem]| (0..a.len().max(b.len())).flat_map(|i| {
+        let o = one(a.get(i), b.get(i));
+        let (Some(p), Some(q)) = (a.get(i), b.get(i)) else { return vec![o] };
+        if !apart(p.paint(), q.paint()) { return vec![o] }
+        let v = relay(p.paint(), q.paint(), t, ra, rb);
+        [v.0, v.1].into_iter().map(|p| { let mut o = o.clone(); *o.paint_mut() = p; o }).collect()
+    }).collect::<Vec<_>>();
     // da un motivo a qualcos'altro: il secondo compare sopra il primo, poco a poco
     let pat = |s: &[AppItem]| s.iter().find_map(|s| if let Paint::Pattern { id, .. } = s.paint() { Some(*id) } else { None });
     let mut o = if pat(&fa) != pat(&fb) {

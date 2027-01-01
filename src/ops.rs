@@ -257,13 +257,19 @@ pub fn trim(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
     out.reverse();
     put_pieces(d, &ids, out)
 }
-/// Una sola forma a metà strada fra due.
-pub fn halfway(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
-    let ids: Vec<Id> = shapes(d, sel).into_iter().filter(|i| doc_path(d, *i).is_some()).collect();
+/// Una sola forma fra due: con 0 è quella più a sinistra (o più in alto, se stanno una sopra l'altra), con 1 l'altra.
+pub fn halfway(d: &mut Doc, sel: &[Id], t: f64) -> Result<Vec<Id>, String> {
+    let ids: Vec<Id> = shapes(d, sel).into_iter().filter(|i| d.node(*i).is_some_and(|n| crate::morph::outline(d, n).is_some())).collect();
     let [a, b] = ids[..] else { return Err(tr("ui.a_blend_needs_two_different_shapes").into()) };
     let world = |i| { let (n, p) = d.find(i).unwrap(); Node { xf: p * n.xf, ..(**n).clone() } };
-    let (m, st) = crate::morph::Between::new(d, &world(a), &world(b)).ok_or(tr("ui.the_operation_failed"))?.at(0.5);
-    replace(d, &ids, |_| Some(Node::new(tr("ui.path"), Kind::Path(bez_to_subs(&m)), st))).map(|i| vec![i]).ok_or(tr("ui.the_operation_failed").into())
+    let m = crate::morph::Between::new(d, &world(a), &world(b)).ok_or(tr("ui.the_operation_failed"))?;
+    let c = |i| world_bounds(d, i).map_or(Point::ZERO, |r| r.center());
+    let v = c(b) - c(a);
+    let back = if v.x.abs() >= v.y.abs() { v.x < 0. } else { v.y < 0. };
+    let mut m = m.node(if back { 1. - t } else { t });
+    // cambia solo l'aspetto: il posto è sempre quello a metà strada
+    if let Some(r) = crate::morph::outline(d, &m).map(|b| path_bbox(&(m.xf * b))) { m.xf = Affine::translate(c(a).midpoint(c(b)) - r.center()) * m.xf }
+    replace(d, &ids, |_| Some(m)).map(|i| vec![i]).ok_or(tr("ui.the_operation_failed").into())
 }
 /// I due oggetti più in alto che si incrociano in quel punto: chi sta sopra e chi sta sotto.
 pub fn crossing(d: &Doc, q: Point) -> Option<(Id, Id)> {
@@ -542,7 +548,7 @@ pub fn combine(d: &mut Doc, sel: &[Id]) -> Option<Id> {
 fn blend_parts(d: &Doc, n: &Node) -> Option<Vec<Node>> {
     let Kind::Blend { a, b, steps, ease } = &n.kind else { return None };
     let m = crate::morph::Between::new(d, a, b);
-    let step = |t: f64| m.as_ref().map(|m| { let (p, st) = m.at(t); Node::new(tr("ui.path"), Kind::Path(bez_to_subs(&p)), st) });
+    let step = |t: f64| m.as_ref().map(|m| m.node(t));
     // con un ritaglio tutti i passaggi devono avere le stesse coordinate; altrimenti i due estremi restano gli originali
     let end = |o: &Arc<Node>, t: f64| if n.crop.is_some() { step(t).unwrap_or_else(|| (**o).clone()) } else { (**o).clone() };
     let mut v = vec![end(a, 0.)];
@@ -561,7 +567,28 @@ fn blend_parts(d: &Doc, n: &Node) -> Option<Vec<Node>> {
     Some(v)
 }
 /// Riunisce ogni contorno esterno con i suoi fori: una "o" resta una "o".
-fn islands(s: Vec<SubPath>) -> Vec<Vec<SubPath>> {
+/// Un contorno pieno che finisce dove comincia è chiuso, anche se nel file manca il comando che lo dice: molte icone sono scritte così.
+/// Senza una linea di contorno basta che sia pieno. `exact`: solo dove il disegno resta identico e i due capi coincidono. Vero se ha chiuso qualcosa.
+pub fn seal(n: &mut Node, exact: bool) -> bool {
+    let fill = n.style.iter().any(|s| s.visible && matches!(s.look, Look::Fill { .. }));
+    let line = n.style.iter().any(|s| s.visible && matches!(s.look, Look::Stroke(_)));
+    let Kind::Path(v) = &mut n.kind else { return false };
+    if !fill || exact && line { return false }
+    let mut any = false;
+    for s in v.iter_mut().filter(|s| !s.closed && s.nodes.len() > 2) {
+        let r = s.nodes.iter().skip(1).fold(Rect::from_points(s.nodes[0].p, s.nodes[0].p), |r, n| r.union_pt(n.p));
+        let (a, b) = (s.nodes[0], s.nodes[s.nodes.len() - 1]);
+        if (a.p - b.p).hypot() <= 1e-4 * r.width().max(r.height()) {
+            // primo e ultimo sono lo stesso nodo
+            s.nodes.pop();
+            s.nodes[0].hin = b.hin + (a.p - b.p);
+        } else if line || exact { continue }
+        s.closed = true;
+        any = true;
+    }
+    any
+}
+pub fn islands(s: Vec<SubPath>) -> Vec<Vec<SubPath>> {
     let b: Vec<BezPath> = s.iter().map(|s| subs_to_bez(std::slice::from_ref(s))).collect();
     let area: Vec<f64> = b.iter().map(|b| b.area().abs()).collect();
     let inside = |i: usize, j: usize| i != j && s[j].closed && area[j] > area[i] && b[i].elements().first().and_then(|e| e.end_point()).is_some_and(|p| b[j].winding(p) != 0);
@@ -573,7 +600,28 @@ fn islands(s: Vec<SubPath>) -> Vec<Vec<SubPath>> {
     }
     v.into_iter().map(|v| v.1).collect()
 }
-/// Divide in tracciati separati: sottotracciati, passaggi di una fusione, lettere, regioni, parti di un grafico.
+/// Una figura ha dei buchi da staccare?
+pub fn holed(d: &Doc, sel: &[Id]) -> bool {
+    tops(d, sel).iter().filter_map(|i| d.node(*i)).any(|n| {
+        if !matches!(&n.kind, Kind::Path(s) if s.len() > 1 && s.len() < 120) { return false }
+        let mut n = n.clone();
+        seal(&mut n, false);
+        matches!(n.kind, Kind::Path(s) if islands(s.clone()).len() < s.len())
+    })
+}
+/// Ogni contorno diventa una forma piena, buchi compresi.
+pub fn split_holes(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
+    let o: Vec<Id> = tops(d, sel).into_iter().flat_map(|id| {
+        let Some(n) = d.node(id).cloned() else { return vec![] };
+        let Kind::Path(s) = &n.kind else { return vec![id] };
+        let v: Vec<Arc<Node>> = s.iter().map(|s| { let mut m = n.clone(); (m.id, m.kind) = (new_id(), Kind::Path(vec![s.clone()])); Arc::new(m) }).collect();
+        let ids = v.iter().map(|n| n.id).collect();
+        d.siblings(id, |s, i| drop(s.splice(i..=i, v)));
+        ids
+    }).collect();
+    Ok(o)
+}
+/// Divide in tracciati separati, ognuno con i suoi buchi: sottotracciati, passaggi di una fusione, lettere, regioni, parti di un grafico.
 /// Nei gruppi lavora su ogni oggetto. Errore se non c'è nulla da dividere.
 pub fn break_apart(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
     fn one(d: &mut Doc, id: Id) -> Option<Vec<Id>> {
@@ -607,9 +655,8 @@ pub fn break_apart(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
             _ => {
                 // angoli ed effetti si fissano prima: divisi, ognuno li applicherebbe per conto suo
                 if n.corners.r > 0. || !n.effects.is_empty() { to_path(d, &[id]) }
-                let n = d.node(id)?.clone();
-                let Kind::Path(s) = &n.kind else { return None };
-                put(d, s.iter().map(|s| { let mut m = n.clone(); (m.id, m.kind) = (new_id(), Kind::Path(vec![s.clone()])); m }).collect())
+                d.edit(id, |n| drop(seal(n, false)));
+                letters(d, id)
             }
         }
     }
@@ -625,7 +672,7 @@ pub fn break_apart(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
     let before = d.clone();
     let mut any = false;
     let o = tops(d, sel).into_iter().flat_map(|id| match one(d, id) { Some(v) => { any = true; v } None => vec![id] }).collect();
-    if !any { *d = before; return Err(tr("ui.nothing_to_split").into()) }
+    if !any { *d = before; return Err(tr(if holed(d, sel) { "ui.only_holes" } else { "ui.nothing_to_split" }).into()) }
     Ok(o)
 }
 pub fn network(d: &mut Doc, sel: &[Id]) -> Result<Id, String> {
@@ -646,7 +693,7 @@ pub fn network(d: &mut Doc, sel: &[Id]) -> Result<Id, String> {
     replace(d, &ids, |_| Some(Node::new(tr("ui.network"), Kind::Net(net), st))).ok_or(tr("ui.the_operation_failed").into())
 }
 pub fn blend(d: &mut Doc, a: Id, b: Id, steps: u32) -> Option<Id> {
-    let ok = |i| doc_path(d, i).is_some();
+    let ok = |i| d.node(i).is_some_and(|n| crate::morph::outline(d, n).is_some());
     if a == b || !ok(a) || !ok(b) {
         return None;
     }
@@ -750,6 +797,7 @@ pub fn settle(d: &mut Doc, drag: &[Id]) -> Vec<String> {
         }
     }
     relayout(d);
+    crate::persp::settle(d);
     e
 }
 /// Costruttore di forme: unisce le regioni toccate e le sottrae agli originali.
@@ -848,8 +896,8 @@ pub fn set_doc_path(d: &mut Doc, id: Id, b: &BezPath) {
         n.corners = Corners::default();
     });
 }
-/// Gomma vettoriale / coltello: sottrae `cut` (coordinate documento). `line`: la linea del coltello.
-pub fn cut(d: &mut Doc, sel: &[Id], cut: &BezPath, line: Option<(Point, Point)>) -> Vec<Id> {
+/// Gomma vettoriale: sottrae `cut` (coordinate documento).
+pub fn cut(d: &mut Doc, sel: &[Id], cut: &BezPath) -> Vec<Id> {
     let c = geom::to_poly(cut, false);
     let cb = path_bbox(cut);
     let mut out = vec![];
@@ -865,8 +913,7 @@ pub fn cut(d: &mut Doc, sel: &[Id], cut: &BezPath, line: Option<(Point, Point)>)
             continue;
         }
         if netops::is_net(d, id) {
-            // una rete resta intera: il coltello divide le regioni, che continuano a condividere il bordo
-            match line { Some((a, b)) => { netops::knife(d, id, a, b); out.push(id) } None => if netops::erase(d, id, cut) { out.push(id) } }
+            if netops::erase(d, id, cut) { out.push(id) }
             continue;
         }
         let p = geom::to_poly(&b, false);
@@ -881,41 +928,8 @@ pub fn cut(d: &mut Doc, sel: &[Id], cut: &BezPath, line: Option<(Point, Point)>)
         }
         set_doc_path(d, id, &geom::refit(&r));
         out.push(id);
-        if line.is_some() {
-            let parts = geom::components(&r);
-            if parts.len() > 1 {
-                for p in &parts[1..] {
-                    let k = duplicate(d, &[id], Vec2::ZERO);
-                    set_doc_path(d, k[0], &geom::refit(p));
-                    out.extend(k);
-                }
-                set_doc_path(d, id, &geom::refit(&parts[0]));
-            }
-        }
     }
     out
-}
-/// Proietta la selezione su un piano della griglia prospettica (true = destro).
-pub fn place_in_perspective(d: &mut Doc, sel: &[Id], right: bool) {
-    let g = d.persp.clone();
-    let vp = if right { g.right } else { g.left };
-    for id in tops(d, sel) {
-        let Some(r) = world_bounds(d, id) else { continue };
-        // lo spigolo verticale passa per l'origine; le orizzontali convergono nel punto di fuga
-        let dist = (vp.x - g.origin.x).abs().max(1.);
-        let map = |x: f64, y: f64| {
-            let u = if right { x - r.x0 } else { r.x1 - x };
-            let t = u / (u + dist);
-            Point::new(g.origin.x, g.origin.y + (y - r.y1)).lerp(vp, t)
-        };
-        let q = [map(r.x0, r.y0), map(r.x1, r.y0), map(r.x1, r.y1), map(r.x0, r.y1)];
-        let inv = d.world(id).inverse();
-        let q = q.map(|p| inv * p);
-        d.edit(id, |n| {
-            n.effects.retain(|e| !matches!(e, Effect::Perspective(_)));
-            n.effects.push(Effect::Perspective(q));
-        });
-    }
 }
 /// Estremità di un tracciato aperto: indice complessivo del nodo e vero se è l'inizio.
 pub fn open_end(s: &[SubPath], flat: usize) -> Option<(usize, bool)> {
@@ -994,6 +1008,71 @@ pub fn join(d: &mut Doc, a: (Id, usize), b: (Id, usize)) -> Result<Id, &'static 
     }
     d.edit(a.0, |n| n.kind = Kind::Path(sa));
     Ok(a.0)
+}
+/// Dove stanno due nodi vicini dello stesso tracciato: sottotracciato e nodo da cui parte il lato che li unisce.
+fn side_of(s: &[SubPath], a: usize, b: usize) -> Option<(usize, usize)> {
+    let mut k = 0;
+    for (i, p) in s.iter().enumerate() {
+        let n = p.nodes.len();
+        if (k..k + n).contains(&a) {
+            if !(k..k + n).contains(&b) || a == b { return None }
+            let (x, y) = ((a - k).min(b - k), (a - k).max(b - k));
+            // i due estremi di un segmento solo non si scollegano: sparirebbe
+            if p.closed && y - x == n - 1 { return Some((i, y)) }
+            return (y - x == 1 && (p.closed || n > 2)).then_some((i, x));
+        }
+        k += n;
+    }
+    None
+}
+/// Questi due nodi sono già uniti da un lato?
+pub fn linked(d: &Doc, v: &[(Id, usize)]) -> bool {
+    let [(i, a), (j, b)] = *v else { return false };
+    i == j && match d.node(i).map(|n| &n.kind) { Some(Kind::Net(n)) => n.joined(a, b), Some(Kind::Path(s)) => side_of(s, a, b).is_some(), _ => false }
+}
+/// Toglie il lato fra due nodi. Un tracciato chiuso si apre lì, uno aperto si divide; un nodo rimasto solo sparisce.
+/// Restituisce i due nodi, se ci sono ancora.
+pub fn unlink(d: &mut Doc, v: &[(Id, usize)]) -> Option<Vec<(Id, usize)>> {
+    if !linked(d, v) { return None }
+    let (id, a, b) = (v[0].0, v[0].1, v[1].1);
+    let mut o = vec![];
+    let mut empty = false;
+    d.edit(id, |n| match &mut n.kind {
+        Kind::Net(n) => {
+            let at = [n.verts[a], n.verts[b]];
+            n.disconnect(a, b);
+            empty = n.edges.is_empty();
+            o = at.iter().filter_map(|p| n.verts.iter().position(|q| q == p)).map(|k| (id, k)).collect();
+        }
+        Kind::Path(s) => {
+            let (i, k) = side_of(s, a, b).unwrap();
+            let mut p = s.remove(i);
+            let l = p.nodes.len();
+            p.nodes[k].hout = p.nodes[k].p;
+            p.nodes[(k + 1) % l].hin = p.nodes[(k + 1) % l].p;
+            let base: usize = s[..i].iter().map(|s| s.nodes.len()).sum();
+            if p.closed {
+                p.nodes.rotate_left((k + 1) % l);
+                p.closed = false;
+                s.insert(i, p);
+                o = vec![(id, base), (id, base + l - 1)];
+            } else {
+                let tail = p.nodes.split_off(k + 1);
+                let mut at = base;
+                let mut i = i;
+                for (first, nodes) in [(true, p.nodes), (false, tail)] {
+                    let n = nodes.len();
+                    if n < 2 { continue }
+                    o.push((id, if first { at + n - 1 } else { at }));
+                    s.insert(i, SubPath { nodes, closed: false });
+                    (i, at) = (i + 1, at + n);
+                }
+            }
+        }
+        _ => {}
+    });
+    if empty { d.remove(id); }
+    Some(o)
 }
 /// Sostituisce dei nodi con uno solo, nel loro baricentro: due estremità aperte, anche di tracciati diversi, o nodi vicini dello stesso tracciato.
 pub fn fuse(d: &mut Doc, v: &[(Id, usize)]) -> Result<(Id, usize), &'static str> {
@@ -1377,6 +1456,19 @@ mod tests {
         let was = d.clone();
         assert_eq!(break_apart(&mut d, &[t]).unwrap().len(), 3);
         assert!(same(&was, &d) < 60);
+        // un fiore e un anello in un tracciato solo, scritti senza chiuderli: ognuno tiene i suoi buchi
+        let mut d = Doc::new(300., 100.);
+        let l = d.layers[0].id;
+        let b = BezPath::from_svg("M0 0H40V40H0V0M10 10V30H30V10H10M60 0H90V40H60V0").unwrap();
+        let t = add(&mut d, l, Node::new("p", Kind::Path(bez_to_subs(&b)), vec![f(9, 9, 9)]));
+        assert!(holed(&d, &[t]));
+        let was = d.clone();
+        let v = break_apart(&mut d, &[t]).unwrap();
+        let subs = |d: &Doc, i: Id| if let Kind::Path(s) = &d.node(i).unwrap().kind { assert!(s.iter().all(|s| s.closed && s.nodes.len() == 4)); s.len() } else { 0 };
+        assert_eq!((v.len(), subs(&d, v[0]), subs(&d, v[1]), same(&was, &d) < 60), (2, 2, 1, true));
+        // rifarlo non stacca i buchi: c'è una voce apposta
+        assert_eq!(break_apart(&mut d, &v[..1]), Err(tr("ui.only_holes").into()));
+        assert_eq!(split_holes(&mut d, &v[..1]).unwrap().len(), 2);
         // ripetizione in cerchio: gli effetti non si applicano due volte
         let mut d = Doc::new(300., 300.);
         let l = d.layers[0].id;
@@ -1428,7 +1520,7 @@ mod tests {
         let v = subtract_below(&mut d, &s).unwrap();
         assert_eq!((area(&d, &v), doc_path(&d, v[0]).unwrap().bounding_box().x0.round()), (vec![6000], 100.));
         let (mut d, s) = make();
-        let v = halfway(&mut d, &s).unwrap();
+        let v = halfway(&mut d, &s, 0.5).unwrap();
         assert!((doc_path(&d, v[0]).unwrap().bounding_box().x0 - 30.).abs() < 1.);
         // un gruppo vale come i suoi elementi
         let (mut d, s) = make();
@@ -1454,8 +1546,7 @@ mod tests {
         let r = shape_build(&mut d, &[a, b], &[Point::new(15., 15.)], false).unwrap();
         assert_eq!(r.len(), 3);
         let (mut d, a, _) = two();
-        let k = kurbo::Rect::new(-5., 9.9, 40., 10.).to_path(0.1);
-        assert_eq!(cut(&mut d, &[a], &k, Some((Point::new(-5., 9.95), Point::new(40., 9.95)))).len(), 2);
+        assert_eq!(crate::knife::slice(&mut d, &[a], Point::new(-5., 9.95), Point::new(40., 9.95)).unwrap().len(), 2);
     }
     fn open_line(d: &mut Doc, p: &[(f64, f64)]) -> Id {
         let l = d.layers[0].id;
@@ -1732,8 +1823,8 @@ mod stress {
                     11 => align(&mut d, &s, [Al::L, Al::CX, Al::B][rnd(3)], None, true),
                     12 => distribute(&mut d, &s, rnd(2) == 0),
                     13 => drop(shape_build(&mut d, &s, &[p, p + Vec2::new(40., 9.)], rnd(2) == 0)),
-                    14 => drop(cut(&mut d, &s, &kurbo::Circle::new(p, 60.).to_path(0.1), Some((p, p + Vec2::new(70., 40.))))),
-                    15 => place_in_perspective(&mut d, &s, rnd(2) == 0),
+                    14 => { cut(&mut d, &s, &kurbo::Circle::new(p, 60.).to_path(0.1)); let s: Vec<Id> = s.iter().copied().filter(|i| d.node(*i).is_some()).collect(); let u = Vec2::new(700., 400.); let _ = crate::knife::slice(&mut d, &s, p - u, p + u); }
+                    15 => { crate::persp::toggle(&mut d, &s); if rnd(2) == 0 { crate::persp::turn(&mut d, &s, crate::persp::Side::Floor) } }
                     16 => transform(&mut d, &s, Affine::rotate_about(0.4, p) * Affine::scale_non_uniform(-1., 0.7)),
                     17 => delete(&mut d, &s[..1]),
                     18 => { let e = crate::panels::effects_menu(); let e = e[rnd(e.len())].clone(); d.edit(s[0], |n| n.effects.push(e)); }
@@ -1826,6 +1917,58 @@ mod stress {
             let p = kurbo::ParamCurve::eval(&g, k as f64 / 20.);
             assert!((((p.x - 100.) / 60.).hypot((p.y - 80.) / 30.) - 1.).abs() < 3e-4);
         } }
+    }
+    #[test]
+    fn unlinking_opens_and_splits() {
+        let make = |p: &[(f64, f64)], closed: bool| { let mut d = Doc::new(100., 100.); let l = d.layers[0].id; let id = add(&mut d, l, Node::new("a", Kind::Path(vec![SubPath { nodes: p.iter().map(|p| PNode::corner((*p).into())).collect(), closed }]), vec![])); (d, id) };
+        let subs = |d: &Doc, i| if let Kind::Path(s) = &d.node(i).unwrap().kind { s.iter().map(|s| (s.nodes.len(), s.closed)).collect::<Vec<_>>() } else { panic!() };
+        let sq = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)];
+        // chiuso: si apre in quel lato, e ricollegando torna com'era
+        for (a, b) in [(1, 2), (2, 1), (3, 0), (0, 1)] {
+            let (mut d, id) = make(&sq, true);
+            assert!(linked(&d, &[(id, a), (id, b)]));
+            let v = unlink(&mut d, &[(id, a), (id, b)]).unwrap();
+            assert_eq!(subs(&d, id), [(4, false)]);
+            assert!(!linked(&d, &v));
+            join(&mut d, v[0], v[1]).unwrap();
+            assert_eq!(subs(&d, id), [(4, true)]);
+            assert!((doc_path(&d, id).unwrap().area().abs() - 100.).abs() < 1e-6);
+        }
+        let (d, id) = make(&sq, true);
+        assert!(!linked(&d, &[(id, 0), (id, 2)]) && !linked(&d, &[(id, 0)]));
+        // aperto: si divide, e un nodo rimasto solo sparisce
+        let (mut d, id) = make(&sq, false);
+        assert!(!linked(&d, &[(id, 0), (id, 3)]));
+        let v = unlink(&mut d, &[(id, 1), (id, 2)]).unwrap();
+        assert_eq!((subs(&d, id), v.clone()), (vec![(2, false), (2, false)], vec![(id, 1), (id, 2)]));
+        join(&mut d, v[0], v[1]).unwrap();
+        assert_eq!(subs(&d, id), [(4, false)]);
+        unlink(&mut d, &[(id, 0), (id, 1)]).unwrap();
+        assert_eq!(subs(&d, id), [(3, false)]);
+        // un segmento solo non si scollega: si può ancora chiudere
+        let (d, id) = make(&sq[..2], false);
+        assert!(!linked(&d, &[(id, 0), (id, 1)]));
+    }
+    #[test]
+    fn between_two_shapes_the_left_one_comes_first() {
+        let sq = |x: f64, y: f64, w: f64| Node::new("q", Kind::Rect { x, y, w, h: w, r: 0. }, vec![AppItem::fill(Paint::Solid(Color::black()))]);
+        // qualunque sia l'ordine dei livelli
+        for (p, q) in [((0., 0.), (100., 5.)), ((100., 5.), (0., 0.)), ((0., 0.), (5., 100.)), ((5., 100.), (0., 0.))] {
+            let size = |p: (f64, f64)| if p == (0., 0.) { 10. } else { 30. };
+            let at = |t: f64| {
+                let mut d = Doc::new(200., 200.);
+                let l = d.layers[0].id;
+                let s = [add(&mut d, l, sq(p.0, p.1, size(p))), add(&mut d, l, sq(q.0, q.1, size(q)))];
+                let v = halfway(&mut d, &s, t).unwrap();
+                assert_eq!(d.walk_editable().iter().filter(|n| n.0.children().is_none()).count(), 1);
+                let r = world_bounds(&d, v[0]).unwrap();
+                // a metà strada, qualunque cosa dica il cursore
+                let half = |a: f64, b: f64| (a + size(p) / 2. + b + size(q) / 2.) / 2.;
+                assert!((r.center() - Point::new(half(p.0, q.0), half(p.1, q.1))).hypot() < 1e-6);
+                r.width()
+            };
+            for (t, w) in [(0., 10.), (0.25, 15.), (0.5, 20.), (1., 30.)] { assert!((at(t) - w).abs() < 0.01, "{p:?} {q:?} {t}: {}", at(t)) }
+        }
     }
     #[test]
     fn only_real_crossings() {

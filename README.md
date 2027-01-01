@@ -83,11 +83,11 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Graphics pen:** the brush follows pressure and tilt, and the back of the pen erases. Windows only for now.
 - **Node editing:** select nodes with a rectangle or a lasso, even across several paths. Smooth, corner and G2 continuity, with a curvature comb.
 - **Continue and join:** start the pen on an end point to continue a path; finish on another path to join them.
-- **Locked angles:** hold `Ctrl` while drawing to move in steps of 15°, or `Shift` for 45°. The angle is shown.
-- **Boolean operations:** union, difference, intersection, exclusion, divide, trim, plus a shape builder, a knife and a vector eraser. Right-click a shape to unite it with everything on top of it, or to punch it with all of it, in one click.
+- **Locked angles:** hold `Shift` while drawing to move in steps of 15°. The angle is shown. With the Pen, `Alt` goes straight on along the tangent of the last point: hold it, or tap it once and click (on Linux, when `Alt`+click moves the window).
+- **Boolean operations:** union, difference, intersection, exclusion, divide, trim, plus a shape builder, a vector eraser, and a knife that cuts from edge to edge, with a red line that shows the cut before you click. Right-click a shape to unite it with everything on top of it, or to punch it with all of it, in one click.
 - **Corner radius:** on any path, star, pie slice or text, for all corners or only convex or concave ones. Set it to 0 to get the original back.
 - **Path commands:** simplify, smooth, reverse, combine, break apart, convert to path, expand appearance.
-- **Shared-edge networks:** neighboring regions share one edge, so moving it leaves no gaps. Connect two nodes to split a region, merge nodes into one, delete a node to reconnect its neighbors, and give each region its own color. Union, difference, intersection, exclusion, divide, trim, the shape builder, the knife and the eraser work on networks too: the result is still a network, with its colors and shared edges.
+- **Shared-edge networks:** neighboring regions share one edge, so moving it leaves no gaps. Connect two nodes to split a region, or disconnect them to merge it back, merge nodes into one, delete a node to reconnect its neighbors, and give each region its own color. Union, difference, intersection, exclusion, divide, trim, the shape builder, the knife and the eraser work on networks too: the result is still a network, with its colors and shared edges.
 
 ### Color and appearance
 
@@ -110,8 +110,8 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 ### Effects
 
 - **Live effects:** offset, round corners, roughen, zigzag, twist, arc, wave, mirror, repeat in a line or circle, perspective. Values stay editable.
-- **Depth:** 3D extrusion, a 2.5D fold with a visible back side, and a perspective grid.
-- **Live blend (morph):** intermediate steps between two shapes, including their nodes and any kind of gradient.
+- **Depth:** 3D extrusion, a 2.5D fold with a visible back side, and a perspective grid with two walls and a floor, seen from outside (a building) or from inside (a room). Double-click a shape to put it in perspective: it slides along its wall, snaps to the grid and to the other shapes there, and follows the grid when you move it. X, Y and Z in Properties.
+- **Live blend (morph):** intermediate steps between two shapes, including their nodes and any kind of gradient. Shared-edge networks keep their regions, holes close, open or merge, and a shape that becomes several splits like a drop. Right-click two shapes to get a single one in between, with a slider for which it resembles more.
 - **Local weave:** choose which object passes on top at each crossing.
 
 ### Arranging
@@ -120,8 +120,8 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Align and distribute,** including optical alignment, which estimates visual weight.
 - **Along a line:** spaces objects evenly along a path, and can turn each one to follow it.
 - **Decorate:** fills shapes with copies of other objects, on a regular grid or scattered as if placed by hand, with adjustable density and random color and rotation.
-- **Snapping:** points, edges, bounds, guides and grid, each one optional.
-- **Tidy shapes:** click a shape that is almost right and it becomes right. Checkboxes decide what to correct: nodes the drawing can do without, hand-drawn circles, rectangles and polygons, sides almost horizontal or vertical, sides almost parallel, points that almost touch other shapes. Each outline of a shape, holes included, is corrected on its own. The result shows before you click.
+- **Snapping:** points and centers, guides, edges and curves, alignment and grid, each one optional and always in that order. The Pen shows where the point will land before you click, and lines up with the points already placed.
+- **Tidy shapes:** click a shape that is almost right and it becomes right. Checkboxes decide what to correct: nodes the drawing can do without, hand-drawn circles, rectangles and polygons, sides almost horizontal or vertical, sides almost parallel, points that almost touch other shapes. Each outline of a shape, holes included, is corrected on its own. *Standardize* goes further, for logos, icons and letters traced by hand: it rebuilds the drawing with straight lines and true circular arcs, then restores the symmetry, tangents, equal radii, even stroke widths and shared centers it finds. The result shows before you click.
 - **Many layers at once:** in the Layers panel, `Ctrl`+click adds one row and `Shift`+click takes everything up to it, as with files. Drag one of them and they all move, in the same order. Each row has a thumbnail of its contents alone, and pointing at a row lights up its object on the canvas.
 - **Structure:** layers, groups, clipping masks, non-destructive crop, linked clones, auto layout in rows or columns.
 - **Pages:** multiple artboards; resize, change resolution, crop, fit to selection or drawing, remove objects outside the page.
@@ -137,6 +137,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 
 ### Images and video
 
+- **Paste images:** a screenshot or a picture copied from another program goes straight on the page with `Ctrl+V`.
 - **Tracing:** turns PNG, JPG and WebP images into color paths (based on VTracer).
 - **Video frames:** place a video, scrub through it and choose a frame. The document stores the frame and the path of the video, not the video.
   This needs ffmpeg (on Windows: `winget install ffmpeg`). If you build Vezeria yourself, H.264 MP4 and MOV also work without it.
@@ -171,14 +172,14 @@ On macOS, use `Cmd` instead of `Ctrl`. The program lists the main shortcuts when
 | `Ctrl++` `Ctrl+-` | Zoom; with several objects selected, union and difference |
 | `Ctrl+0` `Ctrl+1` | Fit to window, actual size |
 | `Ctrl+G` `Ctrl+Shift+G` | Group, ungroup |
-| `Ctrl+J` `Ctrl+Shift+J` | Connect two nodes with a segment, merge nodes into one |
+| `Ctrl+J` `Ctrl+Shift+J` | Connect two nodes with a segment, or disconnect them; merge nodes into one |
 | `Ctrl+K` `Ctrl+Shift+K` | Combine, break apart |
 | `Ctrl+L` `Ctrl+Shift+C` | Simplify, convert to path |
 | `Ctrl+7` `Alt+D` | Clipping mask, linked clone |
 | `Ctrl+Alt+P` `Ctrl+Shift+R` | Resize page, fit page to selection |
 | `Ctrl+B` `Ctrl+I` | Bold and italic, while editing text |
 
-Hold `Ctrl` while dragging to suspend snapping.
+Hold `Ctrl` while drawing or dragging to suspend snapping.
 
 ## Command line
 
@@ -280,6 +281,18 @@ VEZERIA_PROVE=/tmp/cases cargo test svg_cases      # writes SVG files and refere
 python3 prove/confronta.py /tmp/cases               # chrome firefox webkit resvg rsvg inkscape
 python3 prove/fessure.py /tmp/cases                 # thin gaps between neighboring shapes
 ```
+
+Two tools were tuned on work done by hand, and that work is kept in `prove/`, so they can be tested again without redoing it:
+
+```
+VEZERIA_TRACCE=/tmp/traced.svg cargo test --release traced_by_hand -- --nocapture   # Tidy shapes > Standardize
+VEZERIA_META=/tmp/blend.svg cargo test --release drawn_by_hand   # Blend: networks and holes
+mkdir /tmp/zoo; VEZERIA_ZOO=/tmp/zoo cargo test --release every_pair   # Blend: hundreds of pairs, as SVG and PNG
+cargo test --release like_a_hand -- --nocapture                                     # Decorate > Scattered
+```
+
+- `prove/tracce.json`: 40 logos, letters and icons traced with the pen, each with its original. The ten icons come from [Material Design Icons](https://pictogrammers.com/library/mdi/) by Pictogrammers, [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0). The test fails if one gets worse than its `limit`; lower the limit when it gets better. The SVG shows tracing, result and original side by side.
+- `prove/decori.json`: 30 shapes whose decorations a person moved by hand. The test compares spacing, margins and irregularity.
 
 `cargo test svg_rules` checks the syntax, IDs, references and numbers of every exported file.
 Open `prove/killer-svg-test.html` in your browser to see the same SVG twice in one page, plus a copy used as an image.

@@ -789,6 +789,9 @@ pub struct Node {
     #[serde(default)]
     pub corners: Corners,
     pub effects: Vec<Effect>,
+    /// posto sulla griglia prospettica; la deformazione è l'effetto Prospettiva, calcolato da qui
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<crate::persp::Plane>,
     pub extrude: Option<Extrude>,
     pub fold: Option<Fold>,
     /// ritaglio diretto non distruttivo, coordinate locali
@@ -801,7 +804,7 @@ impl Node {
     pub fn new(name: &str, kind: Kind, style: Style) -> Node {
         Node {
             id: new_id(), name: name.into(), visible: true, locked: false, xf: Affine::IDENTITY,
-            opacity: 1., mode: BlendMode::Normal, blur: 0., shadow: None, style, corners: Corners::default(), effects: vec![],
+            opacity: 1., mode: BlendMode::Normal, blur: 0., shadow: None, style, corners: Corners::default(), effects: vec![], plane: None,
             extrude: None, fold: None, crop: None, optical_ignore: false, kind,
         }
     }
@@ -1010,6 +1013,9 @@ pub struct PerspGrid {
     pub left: Point,
     pub right: Point,
     pub origin: Point,
+    /// lo spigolo è in fondo e le pareti vengono avanti: una stanza vista da dentro
+    #[serde(default)]
+    pub inside: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Doc {
@@ -1047,6 +1053,7 @@ impl Doc {
                 on: false,
                 left: Point::new(-w * 0.4, h * 0.35), right: Point::new(w * 1.4, h * 0.35),
                 origin: Point::new(w * 0.5, h * 0.8),
+                inside: false,
             },
             bleed: 0.,
             cmyk: false,

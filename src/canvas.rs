@@ -1,5 +1,6 @@
 //! Tela: vista, strumenti, maniglie e sovraimpressioni.
 use crate::i18n::{tr, trf};
+use crate::magnet;
 use crate::app::*;
 use crate::constraints;
 use crate::geom::{self, Arc1};
@@ -36,7 +37,8 @@ enum Drag {
     Lasso(Point),
     Move(Point),
     Handle { i: usize, frame: Affine, r: Rect, id: Option<Id> },
-    Rotate { c: Point, a0: f64 },
+    /// centro, angolo di partenza e dove si è premuto
+    Rotate { c: Point, a0: f64, from: Point },
     Skew { vert: bool, frame: Affine, r: Rect, id: Option<Id>, from: Point },
     ArcH { id: Id, end: bool },
     Shape(Point),
@@ -91,6 +93,10 @@ pub struct Canvas {
     pub edit_text: Option<(Id, bool)>,
     pub preview: Option<Doc>,
     pub menu: Option<crate::menu::Menu>,
+    /// forma intermedia del menu: 0 come la prima, 1 come la seconda
+    pub half: f64,
+    /// dove sta la tela nella finestra
+    pub area: egui::Rect,
     pub deco: crate::decorate::Deco,
     drag: Option<(Drag, String)>,
     base: Option<Doc>,
@@ -115,8 +121,19 @@ pub struct Canvas {
     pub gap: f64,
     pts: Vec<Point>,
     snaps: (Vec<f64>, Vec<f64>),
+    /// righe della parete a cui è agganciata la figura in prospettiva
+    walls: crate::persp::Hits,
+    knife: Blade,
     /// punti (e se sono centri) e tracciati a cui la calamita può attaccarsi, in coordinate documento
-    targets: (Vec<(Point, bool)>, Vec<(Rect, BezPath)>),
+    targets: (Vec<(Point, &'static str)>, Vec<(Rect, BezPath)>),
+    /// per cosa sono stati raccolti i bersagli: scheda, revisione, vista, calamita, esclusi
+    seen_for: Option<(usize, u64, Rect, Magnet, Vec<Id>)>,
+    /// dove atterrerà il prossimo clic, e i nodi con cui è allineato
+    aim: Option<Point>,
+    hit_from: Vec<Point>,
+    /// Alt toccato: il prossimo punto prosegue dritto
+    straight: bool,
+    tap: Tap,
     /// punto agganciato e tipo: chiave del testo da mostrare
     hitp: Option<(Point, &'static str)>,
     pub lasso: bool,
@@ -169,7 +186,7 @@ pub struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Canvas {
-            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, tidy: crate::tidy::TidyState::new(), ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), targets: Default::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
+            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, half: 0.5, area: egui::Rect::NOTHING, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, tidy: crate::tidy::TidyState::new(), ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), walls: [None; 2], knife: Default::default(), targets: Default::default(), seen_for: None, aim: None, hit_from: vec![], straight: false, tap: Tap::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
             hit: (None, None), blend: None, measure: None, star_n: 5, poly: false, brush: Some(BrushKind::Taper), size: 12., radius: 0.,
             gmode: GMode::Kind(GradKind::Linear), diff: (Color::rgb8(255, 170, 90), Color::rgb8(50, 70, 170)), deep: false, board: 0, page_crop: false, dropper: false, loupe: None, color_tol: 2., color_strokes: false, picked: None, pen_in: vec![], pen_now: Default::default(), pen_seen: false, pen_force: true, pen_tilt: true, pen_min: 0.03, flip: None, lock: None, pen_at: None, slot_for: None, slot_auto: false, tall: 0., last_sp: Pos2::ZERO,
         }
@@ -251,7 +268,10 @@ impl Canvas {
     pub fn idle(&self) -> bool {
         self.drag.is_none() && self.pen.is_empty()
     }
+    fn clear_hits(&mut self) { (self.hit, self.hitp) = ((None, None), None); self.hit_from.clear() }
     pub fn reset(&mut self) {
+        (self.aim, self.seen_for) = (None, None);
+        self.hit_from.clear();
         self.menu = None;
         self.page_crop = false;
         self.dropper = false;
@@ -261,7 +281,34 @@ impl Canvas {
         self.pts.clear();
         self.hit = (None, None);
         self.hitp = None;
+        self.knife = Default::default();
     }
+}
+/// Un tasto premuto e lasciato subito, senza fare altro. Su molti Linux Alt+clic muove la finestra e il clic non arriva:
+/// toccare Alt e poi cliccare funziona dappertutto.
+#[derive(Default)]
+struct Tap(Option<(f64, bool)>);
+impl Tap {
+    /// `busy`: nel frattempo è successo altro. Vero nel momento in cui il tasto è stato toccato.
+    fn feed(&mut self, on: bool, busy: bool, time: f64) -> bool {
+        match (on, self.0) {
+            (true, None) => { self.0 = Some((time, busy)); false }
+            (true, Some((t, b))) => { self.0 = Some((t, b || busy)); false }
+            (false, Some((t, b))) => { self.0 = None; !b && !busy && time - t < 0.5 }
+            _ => false,
+        }
+    }
+}
+/// Coltello: da dove parte il taglio e dove può finire.
+#[derive(Default)]
+pub struct Blade {
+    edges: Option<crate::knife::Edges>,
+    start: Option<(Id, Point)>,
+    /// punto del bordo sotto il puntatore
+    over: Option<(Id, Point)>,
+    /// da `start` a `over` si divide davvero qualcosa
+    ready: bool,
+    down: Option<Pos2>,
 }
 /// Figure da illuminare. Di quelle che adesso non ci sono si vede la sagoma che avevano.
 pub struct Light {
@@ -313,6 +360,8 @@ fn grid_step(g: f64, zoom: f64) -> Option<f64> {
     while g * zoom < 8. { g *= 5. }
     Some(g)
 }
+/// Quadretti della griglia prospettica: cinque passi di quella normale, come le sue righe più scure.
+fn persp_step(d: &Doc, zoom: f64) -> Option<f64> { grid_step(d.grid * 5., zoom) }
 fn corner(r: Rect, i: usize) -> Point {
     let (x, y) = [(0., 0.), (0.5, 0.), (1., 0.), (1., 0.5), (1., 1.), (0.5, 1.), (0., 1.), (0., 0.5)][i];
     Point::new(r.x0 + r.width() * x, r.y0 + r.height() * y)
@@ -408,7 +457,21 @@ impl App {
             self.say(m.clone());
         }
     }
+    /// Calamita sulla griglia prospettica: le stesse scelte di quella normale.
+    fn pull(&self, v: &View, off: bool) -> Option<crate::persp::Pull> {
+        let (m, d) = (self.magnet, &self.t().doc);
+        (m.on && !off).then(|| crate::persp::Pull { step: persp_step(d, v.z).filter(|_| m.grid && d.persp.on), bounds: m.bounds, zoom: v.z })
+    }
     fn collect_snaps(&mut self) {
+        // disegnando, anche l'oggetto scelto attira: di solito è quello appena fatto
+        let skip: Vec<Id> = if matches!(self.tool, Tool::Select | Tool::Node | Tool::Persp) { self.t().sel.clone() } else { vec![] };
+        let (t, m) = (self.t(), self.magnet);
+        let key = (self.cur, t.rev, self.cv.vis, m, skip.clone());
+        if self.cv.seen_for.as_ref() == Some(&key) && self.tool != Tool::Node { return }
+        self.collect(&skip);
+        self.cv.seen_for = Some(key);
+    }
+    fn collect(&mut self, skip: &[Id]) {
         let (t, m) = (self.t(), self.magnet);
         // un oggetto fuori dallo schermo attirerebbe verso linee di cui non si vede l'origine
         let vis = self.cv.vis;
@@ -425,16 +488,11 @@ impl App {
         if m.bounds {
             t.doc.boards.iter().for_each(|b| add(b.rect));
             for l in t.doc.layers.iter().filter(|l| l.visible) {
-                for c in l.children().unwrap().iter().filter(|c| c.visible && !c.locked && !t.sel.contains(&c.id)).take(3000) {
+                for c in l.children().unwrap().iter().filter(|c| c.visible && !c.locked && !skip.contains(&c.id)).take(3000) {
                     if let Some(r) = ops::world_bounds(&t.doc, c.id).filter(|r| r.width() < 1e6 && seen(r)) {
                         add(r);
                     }
                 }
-            }
-        }
-        if m.guides {
-            for (v, g) in &t.doc.guides {
-                if *v { x.push(*g) } else { y.push(*g) }
             }
         }
         if m.points || m.edges {
@@ -448,32 +506,31 @@ impl App {
                 }
             }
             let mut l = vec![];
-            leaves(&t.doc.layers, Affine::IDENTITY, &t.sel, &mut l);
+            leaves(&t.doc.layers, Affine::IDENTITY, skip, &mut l);
             for (n, w) in l {
                 if ops::world_bounds(&t.doc, n.id).is_some_and(|r| !seen(&r)) { continue }
                 if m.points {
-                    if let Some(r) = ops::world_bounds(&t.doc, n.id).filter(|r| r.area() > 0.) { pts.push((r.center(), true)) }
+                    if let Some(r) = ops::world_bounds(&t.doc, n.id).filter(|r| r.area() > 0.) { pts.push((r.center(), magnet::CENTER)) }
                 }
                 // le lettere avrebbero centinaia di punti: per il testo basta l'ingombro
                 if matches!(n.kind, Kind::Text(_) | Kind::Clone(_) | Kind::Graph(_) | Kind::Blend { .. }) { continue }
                 let b = match &n.kind { Kind::Net(net) => Some(net.edges_path()), _ => scene::node_path(&t.doc, &n) };
                 let Some(b) = b.map(|b| w * b).filter(|b| !b.elements().is_empty() && b.elements().len() < 4000) else { continue };
-                if m.points && pts.len() < 40_000 { pts.extend(b.segments().flat_map(|s| [s.start(), s.end()]).map(|p| (p, false))) }
+                if m.points && pts.len() < 40_000 { pts.extend(b.segments().flat_map(|s| [Some((s.start(), magnet::POINT)), Some((s.end(), magnet::POINT)), if let kurbo::PathSeg::Line(l) = s { Some((l.eval(0.5), magnet::MIDDLE)) } else { None }]).flatten()) }
                 if m.edges && paths.len() < 5000 { paths.push((b.bounding_box(), b)) }
             }
             if self.tool == Tool::Node && m.points {
                 for id in self.node_targets() {
                     let w = t.doc.world(id);
-                    pts.extend(constraints::points(t.doc.node(id).unwrap()).iter().enumerate().filter(|(k, _)| !t.nsel.contains(&(id, *k))).map(|(_, p)| (w * *p, false)));
+                    pts.extend(constraints::points(t.doc.node(id).unwrap()).iter().enumerate().filter(|(k, _)| !t.nsel.contains(&(id, *k))).map(|(_, p)| (w * *p, magnet::POINT)));
                 }
             }
-            if m.points { pts.extend(self.cv.pen.iter().map(|n| (n.p, false))) }
         }
         (self.cv.snaps, self.cv.targets) = ((x, y), (pts, paths));
     }
     /// Scarto da applicare per agganciare i punti dati: prima ai punti, poi ai lati, infine agli allineamenti.
     fn snap_d(&mut self, moving: &[Point], xs: &[f64], ys: &[f64], v: &View, off: bool) -> Vec2 {
-        (self.cv.hit, self.cv.hitp) = ((None, None), None);
+        self.cv.clear_hits();
         if !self.magnet.on || off {
             return Vec2::ZERO;
         }
@@ -483,7 +540,7 @@ impl App {
             for (t, c) in &self.cv.targets.0 {
                 let d = *t - *a;
                 if d.x.abs() < near_pt && d.y.abs() < near_pt && d.hypot() < best.map_or(near_pt, |b| b.0) {
-                    best = Some((d.hypot(), d, *t, if *c { "ui.snap_center" } else { "ui.snap_point" }));
+                    best = Some((d.hypot(), d, *t, *c));
                 }
             }
         }
@@ -497,7 +554,7 @@ impl App {
                         let d = n.distance_sq.sqrt();
                         if d < best.map_or(tol, |b| b.0) {
                             let q = s.eval(n.t);
-                            best = Some((d, q - *a, q, "ui.snap_edge"));
+                            best = Some((d, q - *a, q, magnet::EDGE));
                         }
                     }
                 }
@@ -523,12 +580,44 @@ impl App {
             }
             b
         };
-        let (a, b) = (near(xs, &self.cv.snaps.0), near(ys, &self.cv.snaps.1));
+        let guides = |vert: bool| self.t().doc.guides.iter().filter(|g| self.magnet.guides && g.0 == vert).map(|g| g.1).collect::<Vec<_>>();
+        let (a, b) = (near(xs, &[&self.cv.snaps.0[..], &guides(true)].concat()), near(ys, &[&self.cv.snaps.1[..], &guides(false)].concat()));
         self.cv.hit = (a.map(|a| a.1), b.map(|b| b.1));
         Vec2::new(a.map_or(0., |a| a.0), b.map_or(0., |b| b.0))
     }
     fn snap_p(&mut self, p: Point, v: &View, off: bool) -> Point {
-        p + self.snap_d(&[p], &[p.x], &[p.y], v, off)
+        self.aim_at(p, v, off, &[], true, None)
+    }
+    /// Porta un punto sul bersaglio più importante lì vicino. `own`: nodi del tracciato in corso; `edges`: anche lati e curve;
+    /// `ray`: senza lasciare la semiretta che parte da quel punto in quella direzione.
+    fn aim_at(&mut self, p: Point, v: &View, off: bool, own: &[PNode], edges: bool, ray: Option<(Point, Vec2)>) -> Point {
+        self.cv.clear_hits();
+        let m = self.magnet;
+        let aim = if !m.on || off { ray.map(|r| magnet::Field { zoom: v.z, ..Default::default() }.along(r.0, r.1, p)) } else {
+            let d = &self.t().doc;
+            let guides = |vert: bool| d.guides.iter().filter(|g| m.guides && g.0 == vert).map(|g| g.1).collect::<Vec<_>>();
+            let (last, rest) = own.split_last().map_or((None, own), |(l, r)| (Some(l.p), r));
+            let path = SubPath { nodes: own.to_vec(), closed: false };
+            let f = magnet::Field {
+                zoom: v.z, points: &self.cv.targets.0, paths: if m.edges && edges { &self.cv.targets.1 } else { &[] }, bounds: (&self.cv.snaps.0, &self.cv.snaps.1), guides: (guides(true), guides(false)),
+                own: if m.points || m.bounds { rest.iter().map(|n| n.p).collect() } else { vec![] }, last, align: m.bounds,
+                own_path: if m.edges && edges && own.len() > 1 { path.bez() } else { BezPath::new() },
+                grid: grid_step(d.grid, v.z).filter(|_| m.grid && self.grid), crossings: self.tool == Tool::Pen,
+                persp: persp_step(d, v.z).filter(|_| m.grid && d.persp.on).map(|s| (&d.persp, s)),
+                own_points: m.points,
+            };
+            match ray { Some(r) => Some(f.along(r.0, r.1, p)), None => f.snap(p) }
+        };
+        let Some(a) = aim else { return p };
+        (self.cv.hit, self.cv.hitp, self.cv.hit_from) = (a.lines, a.what.map(|k| (a.p, k)), a.from);
+        if let Some(r) = ray { self.cv.lock = Some((r.0, a.p)) }
+        a.p
+    }
+    /// Dove va la punta della Penna. Maiusc: a passi di 15°. Alt: dritta lungo la tangente dell'ultimo nodo. Ctrl: senza calamita.
+    fn pen_aim(&mut self, q: Point, v: &View, m: egui::Modifiers) -> Point {
+        let own = self.cv.pen.clone();
+        let ray = own.last().and_then(|n| if let Some(s) = step(m) { Some(lock_angle(n.p, q, s) - n.p) } else if m.alt { tangent(&own, false) } else { None }.map(|u| (n.p, u))).filter(|r| r.1.hypot() > 1e-9);
+        self.aim_at(q, v, m.command, &own, true, ray)
     }
     /// Punti dell'oggetto trascinato che la calamita prova ad attaccare.
     fn own_points(doc: &Doc, sel: &[Id]) -> Vec<Point> {
@@ -656,7 +745,7 @@ impl App {
         let mut d = t.doc.clone();
         let mut ok = false;
         d.edit(id, |n| if let Kind::Net(n) = &mut n.kind { ok = n.connect(a, b) });
-        if !ok { self.say(tr("ui.net_already_joined")); return true }
+        if !ok { return true }
         self.face = None;
         self.change(tr("ui.join"), |x| *x = d);
         true
@@ -686,7 +775,16 @@ impl App {
             Err(e) => self.say(tr(e)),
         }
     }
+    /// I due nodi scelti sono già uniti: Collega diventa Scollega.
+    pub fn joined(&self) -> bool { self.tool == Tool::Node && ops::linked(&self.t().doc, &self.t().nsel) }
     pub fn join(&mut self) {
+        if self.joined() {
+            let v = self.t().nsel.clone();
+            self.face = None;
+            let o = self.change(tr("ui.unlink"), |d| ops::unlink(d, &v)).unwrap_or_default();
+            self.tab().nsel = o;
+            return self.clean_sel();
+        }
         if self.join_net() { return }
         let ends: Vec<(Id, usize)> = self.t().nsel.iter().copied().filter(|(i, k)| matches!(self.t().doc.node(*i).map(|n| &n.kind), Some(Kind::Path(s)) if ops::open_end(s, *k).is_some())).collect();
         let pair = if self.tool == Tool::Node && ends.len() == 2 { Some((ends[0], ends[1])) } else { ops::nearest_ends(&self.t().doc, &self.t().sel) };
@@ -822,7 +920,7 @@ impl App {
             ui.set_min_width(190.);
             ui.strong(tr("ui.snap_to"));
             let m = &mut self.magnet;
-            for (v, k) in [(&mut m.points, "ui.snap_points"), (&mut m.edges, "ui.snap_edges"), (&mut m.bounds, "ui.snap_bounds"), (&mut m.guides, "ui.snap_guides"), (&mut m.grid, "ui.snap_grid")] {
+            for (v, k) in [(&mut m.points, "ui.snap_points"), (&mut m.guides, "ui.snap_guides"), (&mut m.edges, "ui.snap_edges"), (&mut m.bounds, "ui.snap_bounds"), (&mut m.grid, "ui.snap_grid")] {
                 ui.add_enabled(m.on, egui::Checkbox::new(v, tr(k)));
             }
             ui.separator();
@@ -885,7 +983,8 @@ impl App {
                 if ui.button(tr("ui.smooth")).clicked() { self.nodes_op(tr("ui.smooth_node"), |s, v| geom::auto_smooth(s, Some(v))) }
                 if ui.button(tr("ui.g2_curvature")).on_hover_text(tr("ui.makes_the_curvature_of_the_path")).clicked() { self.nodes_op(tr("ui.g2_continuity"), |s, _| geom::make_g2(s)) }
                 if ui.button(tr("ui.split_here")).clicked() { self.split_nodes() }
-                if ui.button(tr("ui.join")).on_hover_text(tr("ui.join_hint")).clicked() { self.join() }
+                let (name, hint) = if self.joined() { ("ui.unlink", "ui.unlink_hint") } else { ("ui.join", "ui.join_hint") };
+                if ui.button(tr(name)).on_hover_text(tr(hint)).clicked() { self.join() }
                 if ui.button(tr("ui.fuse")).on_hover_text(tr("ui.fuse_hint")).clicked() { self.fuse() }
                 if ui.button(tr("ui.close_open")).clicked() { self.nodes_op(tr("ui.close_open_path"), |s, _| s.closed = !s.closed) }
                 if ui.button(tr("ui.convert_to_path")).clicked() { self.convert_to_path() }
@@ -926,8 +1025,15 @@ impl App {
                 }
             }
             Tool::Persp => {
-                if ui.button(tr("ui.place_on_left_plane")).clicked() { self.act(tr("ui.perspective"), |d, s| { ops::place_in_perspective(d, s, false); None }) }
-                if ui.button(tr("ui.place_on_right_plane")).clicked() { self.act(tr("ui.perspective"), |d, s| { ops::place_in_perspective(d, s, true); None }) }
+                let mut inside = self.t().doc.persp.inside;
+                for (val, icon, k, hint) in [(false, icons::CORNER_OUT, "ui.persp_out", "ui.persp_out_hint"), (true, icons::CORNER_IN, "ui.persp_in", "ui.persp_in_hint")] {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    if icons::button(ui, icon, 26., inside == val, tr(hint)).clicked() | ui.selectable_label(inside == val, tr(k)).on_hover_text(tr(hint)).clicked() { inside = val }
+                    ui.add_space(6.);
+                }
+                ui.spacing_mut().item_spacing.x = 6.;
+                if inside != self.t().doc.persp.inside { self.change(tr("ui.perspective_grid"), |d| (d.persp.inside, d.persp.on) = (inside, true)) }
+                ui.separator();
                 let mut on = self.t().doc.persp.on;
                 if ui.checkbox(&mut on, tr("ui.show_grid")).changed() { self.tab().doc.persp.on = on }
             }
@@ -1048,6 +1154,7 @@ impl App {
         self.follow_slot();
         self.find_ghosts();
         self.keep_in_view(r);
+        self.cv.area = r;
         self.cv.center = v.d(r.center());
         self.cv.vis = Rect::from_points(v.d(r.min), v.d(r.max));
         if self.cv.menu.is_none() && !self.modal_open() {
@@ -1059,7 +1166,15 @@ impl App {
         }
         self.deco_refresh();
         if resp.secondary_clicked() && self.menu_allowed() && !self.modal_open() {
-            if let Some(p) = resp.interact_pointer_pos().or(resp.hover_pos()) { { let s = ui.ctx().screen_rect(); self.open_menu(p, v.d(p), 5. / v.z, s, |q| v.s(q)) } }
+            if let Some(p) = resp.interact_pointer_pos().or(resp.hover_pos()) {
+                // con la Griglia prospettica il tasto destro riguarda solo la prospettiva
+                let h = ops::hit(&self.t().doc, v.d(p), 5. / v.z, false).filter(|_| self.tool == Tool::Persp);
+                if let Some(h) = h {
+                    let t = self.tab();
+                    if !t.sel.contains(&h) { t.sel = vec![h]; t.nsel.clear() }
+                    self.open_plane_menu(p, self.cv.area, |q| v.s(q))
+                } else { let s = ui.ctx().screen_rect(); self.open_menu(p, v.d(p), 5. / v.z, s, |q| v.s(q)) }
+            }
         }
         let v = View { o: r.min, z: self.t().zoom, pan: self.t().pan };
         let p = ui.painter_at(r);
@@ -1098,7 +1213,7 @@ impl App {
         self.video_poll();
         if self.cv.drag.is_none() && !self.modal_open() { self.video_bar(ui, |p| v.s(p), r) }
     }
-    fn input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, v: &View, m: egui::Modifiers) {
+    fn input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, v: &View, mut m: egui::Modifiers) {
         let ctx = ui.ctx().clone();
         let (press, down, release, pos, mid, space) = ctx.input(|i| (
             i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.interact_pos(),
@@ -1113,11 +1228,33 @@ impl App {
             self.release(v, v.d(sp), m, resp);
             return self.unflip();
         }
+        // Alt+Tab, Alt con un clic o con un altro tasto non sono un tocco
+        let (busy, time) = ctx.input(|i| (away || m.command || m.shift || i.pointer.any_down() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::MouseWheel { .. } | egui::Event::PointerButton { .. })), i.time));
+        let tap = self.cv.tap.feed(m.alt, busy, time);
+        if self.tool != Tool::Pen || self.cv.pen.is_empty() { self.cv.straight = false } else if tap { self.cv.straight = !self.cv.straight }
+        m.alt |= self.cv.straight;
         let Some(sp) = pos else { return };
         self.cv.last_sp = sp;
         let q = v.d(sp);
-        if let (true, false, None, Some(a)) = (self.tool == Tool::Pen && step(m).is_some(), down, &self.cv.drag, self.cv.pen.last().map(|n| n.p)) { self.lock(a, q, m); }
+        // prima ancora del clic si vede dove cadrà il punto
+        if self.cv.drag.is_none() {
+            self.cv.clear_hits();
+            self.cv.aim = None;
+            if resp.contains_pointer() && self.cv.menu.is_none() && !(space || self.cv.dropper) && matches!(self.tool, Tool::Pen | Tool::Line | Tool::Measure) {
+                self.collect_snaps();
+                if self.tool == Tool::Pen {
+                    // su un'estremità da proseguire o da unire conta quella
+                    let end = self.end_at(v, sp).and_then(|e| self.open_ends().into_iter().find(|o| (o.0, o.1) == e)).map(|o| o.2);
+                    let aim = self.pen_aim(q, v, m);
+                    // sul primo nodo il clic chiude
+                    let end = end.or(self.cv.pen.first().map(|n| n.p).filter(|p| self.cv.pen.len() > 1 && (v.s(*p).distance(sp) < 9. || *p == aim)));
+                    if end.is_some() { self.cv.clear_hits(); self.cv.lock = None }
+                    self.cv.aim = Some(end.unwrap_or(aim));
+                } else { self.cv.aim = Some(self.snap_p(q, v, m.command)) }
+            }
+        }
         if self.tool == Tool::Tidy { let id = ops::hit(&self.t().doc, q, 5. / v.z, true); self.tidy_over(id) }
+        if self.tool == Tool::Knife { self.knife_over(v, q, m) }
         self.pen_samples(&pen, press, v, ctx.pixels_per_point() as f64);
         let typing = ctx.wants_keyboard_input();
         if !typing {
@@ -1128,7 +1265,7 @@ impl App {
                     t.doc = b;
                     t.rev += 1;
                     self.cv.drag = None;
-                } else if !self.cv.pen.is_empty() { self.finish_pen(false) } else if self.cv.edit_text.is_none() && !self.graph_none() {
+                } else if self.cv.knife.start.take().is_some() {} else if !self.cv.pen.is_empty() { self.finish_pen(false) } else if self.cv.edit_text.is_none() && !self.graph_none() {
                     let t = self.tab();
                     if t.nsel.is_empty() { t.sel.clear() } else { t.nsel.clear() }
                 }
@@ -1160,6 +1297,8 @@ impl App {
             }
         }
         if resp.double_clicked() { self.double(v, q) }
+        // anche trascinando da un bordo all'altro, come si farebbe con la penna
+        if release && self.tool == Tool::Knife && self.cv.knife.down.take().is_some_and(|p| p.distance(sp) > 8.) && self.cv.knife.ready { self.knife_cut() }
         if self.cv.drag.is_some() {
             let still = down || ctx.input(|i| i.pointer.middle_down());
             if still || release { self.moving(v, sp, q, m) }
@@ -1187,12 +1326,53 @@ impl App {
         c.pen_in.resize(c.pts.len(), c.pen_in.last().copied().unwrap_or(t));
         if c.pts.last().is_none_or(|p| (*p - q).hypot() > step) { c.pts.push(q); c.pen_in.push(t) }
     }
+    fn knife_over(&mut self, v: &View, q: Point, m: egui::Modifiers) {
+        let key = (self.cur, self.t().rev);
+        if self.cv.knife.edges.as_ref().is_none_or(|e| e.key != key) {
+            // il disegno è cambiato: il punto di partenza potrebbe non essere più su un bordo
+            self.cv.knife = Blade { edges: Some(crate::knife::Edges::new(&self.t().doc, key)), down: self.cv.knife.down, ..Default::default() };
+        }
+        let (k, tol) = (&self.cv.knife, 12. / v.z);
+        let e = k.edges.as_ref().unwrap();
+        let nodes = self.magnet.on && self.magnet.points && !m.command;
+        let over = match k.start {
+            Some((_, a)) => match step(m) { Some(s) => e.along(a, lock_angle(a, q, s), q, tol), None => e.near(q, tol, nodes) }.filter(|o| (o.1 - a).hypot() * v.z > 5.),
+            None => e.near(q, tol, nodes),
+        };
+        if over == k.over { return }
+        let ready = k.start.zip(over).is_some_and(|(a, b)| crate::knife::slice(&mut self.t().doc.clone(), &e.hit(a, b), a.1, b.1).is_some());
+        (self.cv.knife.over, self.cv.knife.ready) = (over, ready);
+    }
+    fn knife_click(&mut self, sp: Pos2) {
+        let k = &mut self.cv.knife;
+        k.down = Some(sp);
+        match (k.start, k.over) {
+            (Some(_), Some(_)) if k.ready => self.knife_cut(),
+            (Some(_), Some(_)) => self.say(tr("ui.knife_nothing")),
+            (Some(_), None) => self.say(tr("ui.knife_end")),
+            (None, Some(o)) => (k.start, k.over, k.ready) = (Some(o), None, false),
+            (None, None) => self.say(tr("ui.knife_start")),
+        }
+    }
+    fn knife_cut(&mut self) {
+        let k = &mut self.cv.knife;
+        let (Some(a), Some(b), Some(e)) = (k.start.take(), k.over.take(), &k.edges) else { return };
+        let ids = e.hit(a, b);
+        (k.ready, k.down) = (false, None);
+        let mut d = self.t().doc.clone();
+        let Some(r) = crate::knife::slice(&mut d, &ids, a.1, b.1) else { return };
+        self.change(tr("ui.knife"), |x| *x = d);
+        let t = self.tab();
+        t.sel = r;
+        t.nsel.clear();
+        self.pn.item = None;
+    }
     fn unflip(&mut self) { if let Some(t) = self.cv.flip.take() { self.tool = t } }
     fn cursor(&self, v: &View, sp: Pos2, space: bool) -> CursorIcon {
         if let Some((Drag::Pan(..), _)) = self.cv.drag { return CursorIcon::Grabbing }
         if space || self.tool == Tool::Hand { return CursorIcon::Grab }
         match self.tool {
-            Tool::Select => match self.handle_at(v, sp) {
+            Tool::Select | Tool::Persp => match self.handle_at(v, sp) {
                 Some(8) => CursorIcon::AllScroll,
                 Some(9) => CursorIcon::ResizeHorizontal,
                 Some(10) => CursorIcon::ResizeVertical,
@@ -1210,28 +1390,34 @@ impl App {
             _ => CursorIcon::Crosshair,
         }
     }
-    fn rot_handle(f: Affine, r: Rect, v: &View) -> Pos2 {
-        let a = v.s(f * corner(r, 1));
-        let c = v.s(f * r.center());
+    /// Le otto maniglie e il centro del riquadro, nel disegno: sulla parete, per chi è in prospettiva.
+    fn grips(&self) -> Option<([Point; 8], Point)> {
+        let t = self.t();
+        let (f, r, _) = self.frame()?;
+        if let Some(s) = crate::persp::Sheet::new(&t.doc, &t.sel) { return Some((std::array::from_fn(|i| s.at(corner(s.r, i))), s.at(s.r.center()))) }
+        Some((std::array::from_fn(|i| f * corner(r, i)), f * r.center()))
+    }
+    fn rot_handle(g: &([Point; 8], Point), v: &View) -> Pos2 {
+        let (a, c) = (v.s(g.0[1]), v.s(g.1));
         let d = a - c;
         a + if d.length() < 1. { vec2(0., -1.) } else { d.normalized() } * 24.
     }
     /// Rombi per inclinare: sotto (in orizzontale) e a destra (in verticale).
-    fn skew_handles(f: Affine, r: Rect, v: &View) -> Option<[Pos2; 2]> {
-        let c = v.s(f * r.center());
-        let g = |i| {
-            let a = v.s(f * corner(r, i));
+    fn skew_handles(g: &([Point; 8], Point), v: &View) -> Option<[Pos2; 2]> {
+        let c = v.s(g.1);
+        let h = |i: usize| {
+            let a = v.s(g.0[i]);
             (a.distance(c), a + (a - c).normalized() * 19.)
         };
-        let (a, b) = (g(5), g(3));
+        let (a, b) = (h(5), h(3));
         (a.0 > 9. && b.0 > 9.).then_some([a.1, b.1])
     }
     fn handle_at(&self, v: &View, sp: Pos2) -> Option<usize> {
-        let (f, r, _) = self.frame()?;
-        if let Some(i) = Self::skew_handles(f, r, v).and_then(|h| h.iter().position(|h| h.distance(sp) < 8.)) { return Some(9 + i) }
-        if Self::rot_handle(f, r, v).distance(sp) < 9. { return Some(8) }
+        let g = self.grips()?;
+        if let Some(i) = Self::skew_handles(&g, v).and_then(|h| h.iter().position(|h| h.distance(sp) < 8.)) { return Some(9 + i) }
+        if Self::rot_handle(&g, v).distance(sp) < 9. { return Some(8) }
         // prima gli angoli: su oggetti piccoli sono i più utili
-        [0, 2, 4, 6, 1, 3, 5, 7].into_iter().find(|i| v.s(f * corner(r, *i)).distance(sp) < 7.)
+        [0, 2, 4, 6, 1, 3, 5, 7].into_iter().find(|i| v.s(g.0[*i]).distance(sp) < 7.)
     }
     /// Maniglie di inizio e fine dell'arco (una sola se l'ellisse è intera).
     fn arc_handles(n: &Node) -> Vec<(Point, bool)> {
@@ -1267,6 +1453,16 @@ impl App {
         self.pn.item = None;
         true
     }
+    /// Maniglie del riquadro: misura, rotazione, inclinazione.
+    fn press_handle(&mut self, v: &View, sp: Pos2, q: Point) -> bool {
+        let (Some(k), Some((frame, r, id))) = (self.handle_at(v, sp), self.frame()) else { return false };
+        match k {
+            8 => { let c = frame * r.center(); self.begin(Drag::Rotate { c, a0: (q - c).angle(), from: q }, tr("ui.rotate")) }
+            i @ (9 | 10) => self.begin(Drag::Skew { vert: i == 10, frame, r, id, from: frame.inverse() * q }, tr("ui.skew")),
+            i => self.begin(Drag::Handle { i, frame, r, id }, tr("ui.resize")),
+        }
+        true
+    }
     fn press(&mut self, v: &View, sp: Pos2, q: Point, m: egui::Modifiers, _dbl: bool) {
         self.collect_snaps();
         let tol = 5. / v.z;
@@ -1293,22 +1489,7 @@ impl App {
                     self.collect_snaps();
                     return self.begin(Drag::Move(q), tr("ui.move"));
                 }
-                match self.handle_at(v, sp) {
-                    Some(8) => {
-                        let (f, r, _) = self.frame().unwrap();
-                        let c = f * r.center();
-                        return self.begin(Drag::Rotate { c, a0: (q - c).angle() }, tr("ui.rotate"));
-                    }
-                    Some(i @ (9 | 10)) => {
-                        let (frame, r, id) = self.frame().unwrap();
-                        return self.begin(Drag::Skew { vert: i == 10, frame, r, id, from: frame.inverse() * q }, tr("ui.skew"));
-                    }
-                    Some(i) => {
-                        let (frame, r, id) = self.frame().unwrap();
-                        return self.begin(Drag::Handle { i, frame, r, id }, tr("ui.resize"));
-                    }
-                    None => {}
-                }
+                if self.press_handle(v, sp, q) { return }
                 if let Some(i) = self.t().doc.guides.iter().position(|(vv, g)| if *vv { (g - q.x).abs() < tol } else { (g - q.y).abs() < tol }) {
                     if ops::hit(&self.t().doc, q, 0., true).is_none() {
                         let vert = self.t().doc.guides[i].0;
@@ -1353,8 +1534,8 @@ impl App {
                         return;
                     }
                 }
-                let q = match self.cv.pen.last().map(|n| n.p) { Some(a) if step(m).is_some() => self.lock(a, q, m), _ => self.snap_p(q, v, m.command) };
-                if self.cv.pen.len() > 1 && v.s(self.cv.pen[0].p).distance(sp) < 9. { return self.finish_pen(true) }
+                let q = self.pen_aim(q, v, m);
+                if self.cv.pen.len() > 1 && (v.s(self.cv.pen[0].p).distance(sp) < 9. || (q - self.cv.pen[0].p).hypot() * v.z < 0.5) { return self.finish_pen(true) }
                 // arrivare sull'estremità di un altro tracciato li unisce
                 if let Some((id, i, mut n)) = near.and_then(|(id, k)| self.nodes_to(id, k).map(|(i, n)| (id, i, n))).filter(|o| self.cv.cont.is_none_or(|c| (c.0, c.1) != (o.0, o.1))) {
                     let mut s = SubPath { nodes: std::mem::take(&mut n), closed: false };
@@ -1376,7 +1557,8 @@ impl App {
                 self.cv.pen_in = vec![self.cv.pen_now];
                 self.begin(Drag::Free, "");
             }
-            Tool::Line | Tool::Measure | Tool::Knife => {
+            Tool::Knife => self.knife_click(sp),
+            Tool::Line | Tool::Measure => {
                 let q = self.snap_p(q, v, m.command);
                 self.cv.pts = vec![q, q];
                 self.begin(Drag::Seg(q), "");
@@ -1422,9 +1604,12 @@ impl App {
             Tool::Persp => {
                 let g = &self.t().doc.persp;
                 let k = [g.left, g.right, g.origin].iter().position(|p| v.s(*p).distance(sp) < 11.);
-                if let Some(k) = k { self.begin(Drag::Persp(k as u8), tr("ui.perspective_grid")) } else {
+                if let Some(k) = k { self.begin(Drag::Persp(k as u8), tr("ui.perspective_grid")) } else if !self.press_handle(v, sp, q) {
                     let h = ops::hit(&self.t().doc, q, tol, false);
-                    self.tab().sel = h.into_iter().collect();
+                    let t = self.tab();
+                    if h.is_none_or(|h| !t.sel.contains(&h)) { t.sel = h.into_iter().collect() }
+                    self.pn.item = None;
+                    if h.is_some() { self.begin(Drag::Move(q), tr("ui.move")) }
                 }
             }
             Tool::Picker => self.pick(q, tol, m.alt),
@@ -1791,6 +1976,11 @@ impl App {
             Drag::Move(a) => {
                 let mut dl = q - a;
                 if v.s(a).distance(sp) < 3. && self.t().doc == *self.cv.base.as_ref().unwrap() { return }
+                if crate::persp::together(&self.t().doc, &sel).is_some() {
+                    let (k, mut hits) = (self.pull(v, off), Default::default());
+                    self.live(|d| hits = crate::persp::drag(d, &sel, dl, m.shift, k));
+                    return self.cv.walls = hits;
+                }
                 if m.shift { if dl.x.abs() > dl.y.abs() { dl.y = 0. } else { dl.x = 0. } }
                 if let Some(r) = self.cv.base.as_ref().and_then(|b| ops::sel_bounds(b, &sel)).map(|r| r + dl) {
                     let own: Vec<Point> = self.cv.base.as_ref().map(|b| Self::own_points(b, &sel)).unwrap_or_default().into_iter().map(|p| p + dl).collect();
@@ -1800,8 +1990,15 @@ impl App {
                 self.live(|d| ops::transform(d, &sel, Affine::translate(dl)));
             }
             Drag::Handle { i, frame, r, id } => {
-                let q = self.snap_p(q, v, off);
-                let l = frame.inverse() * q;
+                // la maniglia laterale di un testo cambia il riquadro, anche in prospettiva
+                let text = id.and_then(|i| self.t().doc.node(i)).is_some_and(|n| matches!(&n.kind, Kind::Text(t) if t.on_path.is_none() && i % 4 == if t.vertical() { 1 } else { 3 }));
+                let sheet = self.cv.base.as_ref().and_then(|b| crate::persp::Sheet::new(b, &sel));
+                if let Some(s) = sheet.as_ref().filter(|_| !text) {
+                    let (k, ss, mut hits) = (self.pull(v, off), self.scale_strokes, Default::default());
+                    self.live(|d| hits = s.stretch(d, i, q, m.shift, m.alt, ss, k));
+                    return self.cv.walls = hits;
+                }
+                let (l, r) = match &sheet { Some(s) => { let Some(l) = s.local(q) else { return }; (l, s.r) } None => (frame.inverse() * self.snap_p(q, v, off), r) };
                 let (h, mut a) = (corner(r, i), corner(r, (i + 4) % 8));
                 if m.alt { a = r.center() }
                 let f = |l: f64, a: f64, h: f64| { if (h - a).abs() < 1e-9 { 1. } else { let s = (l - a) / (h - a); if s.abs() < 1e-3 { 1e-3 } else { s } } };
@@ -1810,7 +2007,7 @@ impl App {
                 if m.shift { if i % 2 == 0 { let s = sx.abs().max(sy.abs()); (sx, sy) = (s * sx.signum(), s * sy.signum()) } else { let s = if i % 4 == 1 { sy } else { sx }; (sx, sy) = (s, s) } }
                 let lm = Affine::translate(a.to_vec2()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-a.to_vec2());
                 let ss = self.scale_strokes;
-                self.live(|d| match id {
+                self.live(|d| { match id {
                     Some(id) => drop(d.edit(id, |n| {
                         if let Kind::Text(t) = &mut n.kind {
                             // la maniglia laterale cambia il riquadro, non deforma le lettere
@@ -1837,18 +2034,23 @@ impl App {
                         } else { n.xf *= lm }
                     })),
                     None => ops::transform(d, &sel, lm),
-                });
+                } if let Some(s) = &sheet { s.pin(d, &sel, (i + 4) % 8) } });
             }
             Drag::Skew { vert, frame, r, id, from } => {
-                let l = frame.inverse() * q;
+                let sheet = self.cv.base.as_ref().and_then(|b| crate::persp::Sheet::new(b, &sel));
+                let (l, from, r) = match &sheet {
+                    Some(s) => { let (Some(l), Some(a)) = (s.local(q), s.local(frame * from)) else { return }; (l, a, s.r) }
+                    None => (frame.inverse() * q, from, r),
+                };
                 let (mv, len, a) = if vert { (l.y - from.y, r.width(), corner(r, 7)) } else { (l.x - from.x, r.height(), corner(r, 1)) };
                 let mut k = mv / len.max(1e-9);
                 if m.shift { let st = 15f64.to_radians(); k = ((k.atan() / st).round() * st).clamp(-1.4, 1.4).tan() }
                 let sk = Affine::new(if vert { [1., k, 0., 1., 0., 0.] } else { [1., 0., k, 1., 0., 0.] });
                 let lm = Affine::translate(a.to_vec2()) * sk * Affine::translate(-a.to_vec2());
-                self.live(|d| match id {
-                    Some(id) => drop(d.edit(id, |n| if !n.bake(lm) { n.xf *= lm })),
-                    None => ops::transform(d, &sel, lm),
+                self.live(|d| match (&sheet, id) {
+                    (Some(s), _) => s.skew(d, lm),
+                    (_, Some(id)) => drop(d.edit(id, |n| if !n.bake(lm) { n.xf *= lm })),
+                    _ => ops::transform(d, &sel, lm),
                 });
                 self.say(trf("ui.skew_readout", &[format!("{:.1}", k.atan().to_degrees())]));
             }
@@ -1863,26 +2065,32 @@ impl App {
                     *arc = (3. ..=357.).contains(&a.sweep()).then_some(a);
                 })));
             }
-            Drag::Rotate { c, a0 } => {
-                let mut a = (q - c).angle() - a0;
+            Drag::Rotate { c, a0, from } => {
+                let sheet = self.cv.base.as_ref().and_then(|b| crate::persp::Sheet::new(b, &sel));
+                let mut a = match &sheet {
+                    // l'angolo si misura sulla parete
+                    Some(s) => { let (Some(p), Some(o)) = (s.uv(q), s.uv(from)) else { return }; (p - s.center()).angle() - (o - s.center()).angle() }
+                    None => (q - c).angle() - a0,
+                };
                 // l'angolo di partenza dell'oggetto conta: 0° è l'oggetto dritto, non com'era prima di ruotarlo
                 let was = match (&sel[..], &self.cv.base) { ([id], Some(b)) => b.node(*id).map_or(0., |n| { let k = b.world(*id).as_coeffs(); k[1].atan2(k[0]) + if let Kind::Star { rot, .. } = n.kind { rot } else { 0. } }), _ => 0. };
                 if step(m).is_some() { let k = std::f64::consts::PI / 12.; a = ((was + a) / k).round() * k - was }
                 self.say(format!("{}: {:.1}°", tr("ui.rotate"), ((was + a).to_degrees() + 180.).rem_euclid(360.) - 180. + 0.));
-                self.live(|d| ops::transform(d, &sel, Affine::rotate_about(a, c)));
+                self.live(|d| match &sheet { Some(s) => s.rotate(d, a), None => ops::transform(d, &sel, Affine::rotate_about(a, c)) });
             }
             Drag::Shape(a) => {
                 let mut q = self.snap_p(q, v, off);
                 if self.tool == Tool::Star {
-                    // Maiusc: dritta. Ctrl: a passi. In entrambi i casi 0° è la punta in alto
-                    if m.shift { q = a - Vec2::new(0., (q - a).hypot()); self.cv.lock = Some((a, q)) } else if off { q = self.lock(a, q, m) }
+                    // 0° è la punta in alto
+                    if m.shift { q = self.lock(a, q, m) } else if m.alt { q = a - Vec2::new(0., (q - a).hypot()); self.cv.lock = Some((a, q)) }
                 }
                 if m.shift && self.tool != Tool::Star { let d = q - a; let s = d.x.abs().max(d.y.abs()); q = a + Vec2::new(s * d.x.signum(), s * d.y.signum()) }
-                self.cv.pts = vec![if m.alt { a - (q - a) } else { a }, q];
+                self.cv.pts = vec![if m.alt && self.tool != Tool::Star { a - (q - a) } else { a }, q];
             }
             Drag::Free => self.free_point(q, self.cv.pen_now, 1.5 / v.z),
             Drag::Seg(a) => {
-                let q = if step(m).is_some() { self.lock(a, q, m) } else { self.snap_p(q, v, off) };
+                let ray = step(m).map(|s| (a, lock_angle(a, q, s) - a)).filter(|r| r.1.hypot() > 1e-9);
+                let q = self.aim_at(q, v, off, &[PNode::corner(a)], true, ray);
                 self.cv.pts = vec![a, q];
                 if self.tool == Tool::Measure { self.cv.measure = Some((a, q)) }
             }
@@ -2037,7 +2245,10 @@ impl App {
                 // il nodo può essere stato spostato dalla calamita o da Ctrl: conta quanto si è mosso il cursore
                 if self.cv.pen_at.is_some_and(|p| p.distance(sp) <= 4.) { return }
                 self.cv.pen_at = None;
-                let q = if step(m).is_some() { self.lock(a, q, m) } else { q };
+                // anche la punta della maniglia si aggancia e si allinea; Alt la tiene in linea col tratto che arriva
+                let own = self.cv.pen.clone();
+                let ray = if let Some(s) = step(m) { Some(lock_angle(a, q, s) - a) } else if m.alt { tangent(&own, true) } else { None }.filter(|u| u.hypot() > 1e-9).map(|u| (a, u));
+                let q = self.aim_at(q, v, off, &own, false, ray);
                 // continuando un tracciato il tratto già disegnato non cambia: si regola solo la maniglia d'uscita
                 let old = self.cv.cont.is_some_and(|c| c.2 == self.cv.pen.len());
                 let n = self.cv.pen.last_mut().unwrap();
@@ -2048,13 +2259,14 @@ impl App {
     }
     fn release(&mut self, v: &View, q: Point, m: egui::Modifiers, resp: &egui::Response) {
         let Some((d, label)) = self.cv.drag.take() else { return };
-        (self.cv.hit, self.cv.hitp) = ((None, None), None);
+        self.cv.clear_hits();
         let base = self.pn.width_base.take().or(self.cv.base.take());
         self.cv.base = None;
         let pts = std::mem::take(&mut self.cv.pts);
         let pen = std::mem::take(&mut self.cv.pen_in);
         match d {
-            Drag::Pan(..) | Drag::PenH | Drag::Letters(..) => return,
+            Drag::PenH => { self.cv.straight = false; return }
+            Drag::Pan(..) | Drag::Letters(..) => return,
             Drag::Lasso(a) => {
                 let small = pts.len() < 4 || Rect::from_points(a, q).area() * v.z * v.z < 4. && pts.iter().all(|p| (*p - a).hypot() * v.z < 4.);
                 let poly: geom::Poly = vec![pts.iter().map(|p| [p.x, p.y]).collect()];
@@ -2131,15 +2343,6 @@ impl App {
                         let s = self.stroke.clone().unwrap_or(Stroke::new(Color::black(), 2.));
                         self.insert(tr("ui.line"), Node::new(tr("ui.line"), Kind::Path(vec![SubPath { nodes: vec![PNode::corner(a), PNode::corner(b)], closed: false }]), vec![AppItem::stroke(s)]));
                     }
-                    Tool::Knife => {
-                        let mut l = BezPath::new();
-                        l.move_to(a);
-                        l.line_to(b);
-                        let c = kurbo::stroke(l, &kurbo::Stroke::new(0.02 / v.z.min(1.)).with_caps(kurbo::Cap::Butt), &Default::default(), 0.001);
-                        let s = self.t().sel.clone();
-                        let r = self.change(tr("ui.knife"), |d| ops::cut(d, &s, &c, Some((a, b))));
-                        if !s.is_empty() { self.tab().sel = r }
-                    }
                     _ => {}
                 }
                 return;
@@ -2162,7 +2365,7 @@ impl App {
                     Tool::Eraser => {
                         let c = geom::kstroke_of(&b, &kurbo::Stroke::new(self.cv.size).with_caps(kurbo::Cap::Round), 0.05);
                         let s = self.t().sel.clone();
-                        let r = self.change(tr("ui.eraser"), |d| ops::cut(d, &s, &c, None));
+                        let r = self.change(tr("ui.eraser"), |d| ops::cut(d, &s, &c));
                         if !s.is_empty() { self.tab().sel = r }
                     }
                     Tool::Gradient => {
@@ -2309,10 +2512,19 @@ impl App {
                 if self.cv.pen.len() > 1 && self.cv.cont.is_none_or(|c| self.cv.pen.len() > c.2) { self.cv.pen.pop(); }
                 self.finish_pen(false)
             }
+            Tool::Persp => if ops::hit(&self.t().doc, q, 5. / v.z, false).is_some_and(|h| self.t().sel.contains(&h)) {
+                self.cv.drag = None;
+                self.open_plane_menu(v.s(q), self.cv.area, |q| v.s(q))
+            }
             Tool::Select => {
                 let Some(id) = self.ghost_at(v, v.s(q)).or_else(|| ops::hit(&self.t().doc, q, 5. / v.z, true)) else { return };
                 let k = self.t().doc.node(id).map(|n| n.kind.clone());
                 self.tab().sel = vec![id];
+                // chi sta su una parete non ha nodi da mostrare così com'è: si aprono le voci della prospettiva. Un testo si continua a scrivere
+                if self.t().doc.node(id).is_some_and(|n| n.plane.is_some()) && !matches!(k, Some(Kind::Text(_))) {
+                    self.cv.drag = None;
+                    return self.open_plane_menu(v.s(q), self.cv.area, |q| v.s(q));
+                }
                 match k {
                     _ if self.text_hit(id, q) => {
                         // doppio clic: apre il testo con la parola già scelta
@@ -2401,19 +2613,13 @@ impl App {
         }
         if doc.persp.on {
             let g = &doc.persp;
-            let c = Color32::from_rgba_unmultiplied(190, 90, 220, 120);
-            let top = Point::new(g.origin.x, g.origin.y - 6. * 60.);
-            for (vp, d) in [(g.left, -1.), (g.right, 1.)] {
-                for k in 0..=8 { p.line_segment([v.s(g.origin.lerp(top, k as f64 / 8.)), v.s(vp)], Line::new(1_f32, c)); }
-                let dist = (vp.x - g.origin.x).abs().max(1.);
-                for k in 1..=14 {
-                    let u = k as f64 * 50.;
-                    let f = u / (u + dist);
-                    p.line_segment([v.s(g.origin.lerp(vp, f)), v.s(top.lerp(vp, f))], Line::new(1_f32, c));
-                }
-                let _ = d;
+            let (mut h, l) = doc.boards.first().map_or((360., 700.), |b| (b.rect.height() * 0.6, b.rect.width() * 0.9));
+            if let Some(s) = persp_step(doc, v.z) {
+                h = (h / s).ceil().clamp(1., 400.) * s;
+                for (a, b, floor) in g.lines(s, h, l) { p.line_segment([v.s(a), v.s(b)], Line::new(1_f32, Color32::from_rgba_unmultiplied(190, 90, 220, if floor { 95 } else { 120 }))); }
             }
-            p.line_segment([v.s(g.origin), v.s(top)], Line::new(1.5_f32, c));
+            let c = Color32::from_rgb(190, 90, 220);
+            p.line_segment([v.s(g.origin), v.s(g.show(0., 0., h))], Line::new(2_f32, c));
             if self.tool == Tool::Persp { [g.left, g.right, g.origin].iter().for_each(|q| dot(p, v.s(*q), 6., false)) }
         }
         if let Some((_, _, df)) = t.diff.as_ref() {
@@ -2505,18 +2711,16 @@ impl App {
                 else { line(p, v, &b, Line::new(1_f32, ACC)) }
             }
         }
-        if let (Some((f, b, _)), true) = (self.frame(), matches!(self.tool, Tool::Select)) {
-            let mut q = b.to_path(0.1);
-            q.apply_affine(f);
-            line(p, v, &q, Line::new(1_f32, ACC));
+        if let (Some(g), true) = (self.grips(), matches!(self.tool, Tool::Select | Tool::Persp)) {
+            p.add(egui::Shape::closed_line([0, 2, 4, 6].map(|i| v.s(g.0[i])).to_vec(), Line::new(1_f32, ACC)));
             if !matches!(self.cv.drag, Some((Drag::Move(_), _))) {
-                let rh = Self::rot_handle(f, b, v);
-                p.line_segment([v.s(f * corner(b, 1)), rh], Line::new(1_f32, ACC));
+                let rh = Self::rot_handle(&g, v);
+                p.line_segment([v.s(g.0[1]), rh], Line::new(1_f32, ACC));
                 dot(p, rh, 4.5, false);
-                for h in Self::skew_handles(f, b, v).into_iter().flatten() {
+                for h in Self::skew_handles(&g, v).into_iter().flatten() {
                     p.add(egui::Shape::convex_polygon(vec![h + vec2(0., -5.), h + vec2(5., 0.), h + vec2(0., 5.), h + vec2(-5., 0.)], Color32::WHITE, Line::new(1.2_f32, ACC)));
                 }
-                (0..8).for_each(|i| square(p, v.s(f * corner(b, i)), 3.5, false));
+                (0..8).for_each(|i| square(p, v.s(g.0[i]), 3.5, false));
             }
         }
         if let Some(part) = self.part() { if let Some(n) = t.doc.node(part.id()) {
@@ -2604,17 +2808,23 @@ impl App {
         if let Some(b) = self.cv.blend.and_then(|i| ops::doc_path(doc, i)) { line(p, v, &b, Line::new(2.5_f32, SNAP)) }
         if let Some((q, k)) = self.cv.hitp {
             let s = v.s(q);
-            // quadrato = nodo, cerchio con punto = centro, rombo = lato
+            // quadrato = nodo, triangolo = metà, crocetta = centro, X = incrocio, rombo = lato, più = griglia
+            let c = Color32::from_rgb(255, 130, 0);
+            let cross = |r: f32, d: bool, w: f32, c: Color32| { let (a, b) = if d { (vec2(r, r), vec2(r, -r)) } else { (vec2(r, 0.), vec2(0., r)) }; p.line_segment([s - a, s + a], Line::new(w, c)); p.line_segment([s - b, s + b], Line::new(w, c)); };
             match k {
-                "ui.snap_point" => drop(p.rect(egui::Rect::from_center_size(s, vec2(11., 11.)), 0., SNAP.gamma_multiply(0.35), Line::new(2_f32, SNAP), StrokeKind::Middle)),
-                "ui.snap_center" => {
-                    p.circle_stroke(s, 6., Line::new(2_f32, SNAP));
-                    p.circle_filled(s, 2., SNAP);
-                }
+                magnet::POINT => drop(p.rect(egui::Rect::from_center_size(s, vec2(11., 11.)), 0., c.gamma_multiply(0.35), Line::new(2_f32, c), StrokeKind::Middle)),
+                magnet::MIDDLE => drop(p.add(egui::Shape::convex_polygon(vec![s + vec2(0., -7.), s + vec2(7., 5.), s + vec2(-7., 5.)], c.gamma_multiply(0.35), Line::new(2_f32, c)))),
+                magnet::CENTER => { p.circle_stroke(s, 7., Line::new(1.5_f32, c)); cross(4., false, 1.5, c) }
+                magnet::CROSS => cross(6., true, 2.5, c),
+                magnet::GRID => cross(6., false, 1.5, SNAP),
+                magnet::GUIDE => { p.circle(s, 4., Color32::WHITE, Line::new(2_f32, SNAP)); }
                 _ => drop(p.add(egui::Shape::convex_polygon(vec![s + vec2(0., -7.), s + vec2(7., 0.), s + vec2(0., 7.), s + vec2(-7., 0.)], SNAP.gamma_multiply(0.35), Line::new(2_f32, SNAP)))),
             }
-            label(p, s + vec2(12., -24.), tr(k).to_string());
+            // guide e griglia si vedono già: un'etichetta che segue il puntatore darebbe fastidio
+            if !matches!(k, magnet::GRID | magnet::GUIDE) { label(p, s + vec2(12., -24.), tr(k).to_string()) }
         }
+        for q in &self.cv.hit_from { p.circle(v.s(*q), 5., Color32::WHITE, Line::new(2_f32, SNAP)); }
+        for (a, b) in self.cv.walls.iter().flatten().filter(|_| self.cv.drag.is_some()) { p.line_segment([v.s(*a), v.s(*b)], Line::new(1.5_f32, SNAP)); }
         for (x, vert) in [(self.cv.hit.0, true), (self.cv.hit.1, false)] {
             if let Some(x) = x {
                 let s = v.s(Point::new(x, x));
@@ -2627,12 +2837,26 @@ impl App {
             if let Some((_, _, q)) = mouse.and_then(|m| { let e = self.end_at(v, m)?; self.open_ends().into_iter().find(|o| (o.0, o.1) == e) }) {
                 p.circle_stroke(v.s(q), 8., Line::new(2_f32, SNAP));
                 label(p, v.s(q) + vec2(12., -24.), tr(if self.cv.pen.is_empty() { "ui.pen_continue" } else { "ui.pen_join" }).to_string());
+            } else if let Some(q) = self.cv.aim.filter(|a| self.cv.pen.len() > 1 && *a == self.cv.pen[0].p) {
+                p.circle_stroke(v.s(q), 8., Line::new(2_f32, SNAP));
+                label(p, v.s(q) + vec2(12., -24.), tr("ui.pen_close").to_string());
             }
+        }
+        if self.tool == Tool::Knife {
+            let (k, red) = (&self.cv.knife, Color32::from_rgb(230, 38, 38));
+            let over = k.over.filter(|_| mouse.is_some()).map(|o| v.s(o.1));
+            let point = |c: Pos2, on: bool| { p.circle(c, 5., if on { red } else { Color32::from_gray(150) }, Line::new(1.5_f32, Color32::WHITE)); };
+            if let (Some(a), Some(b), true) = (k.start, over, k.ready) {
+                p.line_segment([v.s(a.1), b], Line::new(4_f32, Color32::from_white_alpha(200)));
+                p.line_segment([v.s(a.1), b], Line::new(2_f32, red));
+            }
+            if let Some(o) = over { point(o, k.start.is_none() || k.ready) }
+            if let Some(a) = k.start { point(v.s(a.1), true) }
         }
         // anteprime
         if !self.cv.pen.is_empty() {
             let mut n = self.cv.pen.clone();
-            if let (Some(m), None) = (mouse, &self.cv.drag) { n.push(PNode::corner(self.cv.lock.map(|l| l.1).unwrap_or(v.d(m)))) }
+            if let (Some(m), None) = (mouse, &self.cv.drag) { n.push(PNode::corner(self.cv.aim.unwrap_or(v.d(m)))) }
             line(p, v, &SubPath { nodes: n, closed: false }.bez(), Line::new(1.5_f32, ACC));
             for (i, n) in self.cv.pen.iter().enumerate() {
                 if i + 1 == self.cv.pen.len() && n.hout != n.p {
@@ -2894,9 +3118,14 @@ mod pen_tests {
     }
 }
 
-/// Passo degli angoli disegnando: Ctrl 15°, Maiusc 45°. Lo zero è lo stesso.
-fn step(m: egui::Modifiers) -> Option<f64> {
-    if m.command { Some(15.) } else if m.shift { Some(45.) } else { None }
+/// Passo degli angoli disegnando: Maiusc, 15°. Ctrl è della calamita.
+fn step(m: egui::Modifiers) -> Option<f64> { m.shift.then_some(15.) }
+/// Direzione in cui prosegue dritto un tracciato. `incoming`: quella con cui arriva all'ultimo nodo, qualunque maniglia abbia in uscita.
+fn tangent(n: &[PNode], incoming: bool) -> Option<Vec2> {
+    let (l, r) = n.split_last()?;
+    let back = r.last().map(|p| if (p.hout - p.p).hypot() > 1e-9 { l.p - p.hout } else { l.p - p.p });
+    if incoming { return back.filter(|v| v.hypot() > 1e-9).or((r.is_empty()).then_some(l.p - l.hin).filter(|v| v.hypot() > 1e-9)) }
+    [Some(l.hout - l.p), Some(l.p - l.hin), back].into_iter().flatten().find(|v| v.hypot() > 1e-9)
 }
 /// Il punto più vicino a `q` su una retta per `a` inclinata di un multiplo di `step` gradi.
 fn lock_angle(a: Point, q: Point, step: f64) -> Point {
@@ -2911,6 +3140,16 @@ fn lock_angle(a: Point, q: Point, step: f64) -> Point {
 #[cfg(test)]
 mod lock_tests {
     use super::*;
+    #[test]
+    fn a_tap_is_quick_and_alone() {
+        let run = |v: &[(bool, bool, f64)]| { let mut t = Tap::default(); v.iter().filter(|e| t.feed(e.0, e.1, e.2)).count() };
+        assert_eq!(run(&[(false, false, 0.), (true, false, 1.), (true, false, 1.1), (false, false, 1.2), (false, false, 1.3)]), 1);
+        // tenuto a lungo, usato con un clic, o finito in un'altra finestra
+        assert_eq!(run(&[(true, false, 1.), (false, false, 2.)]), 0);
+        assert_eq!(run(&[(true, false, 1.), (true, true, 1.1), (false, false, 1.2)]), 0);
+        assert_eq!(run(&[(true, false, 1.), (false, true, 1.1)]), 0);
+        assert_eq!(run(&[(true, false, 1.), (false, false, 1.1), (true, false, 1.2), (false, false, 1.3)]), 2);
+    }
     #[test]
     fn ctrl_and_shift_share_their_zero() {
         let a = Point::new(10., 20.);

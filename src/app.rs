@@ -154,6 +154,10 @@ pub struct App {
     saved_at: Instant,
     trace: Arc<Mutex<Option<Result<Node, String>>>>,
     recover: Vec<PathBuf>,
+    recent: Vec<PathBuf>,
+    silent: crate::clip::Silent,
+    /// appunti chiesti e non ancora arrivati
+    clip_ask: Option<std::sync::mpsc::Receiver<crate::clip::Got>>,
 }
 fn theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -233,6 +237,7 @@ impl App {
         };
         let recover = crate::i18n::data_dir().and_then(|d| std::fs::read_dir(d).ok()).map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "svg")).collect()).unwrap_or_default();
         let mut a = App {
+            recent: crate::recent::load(), silent: Default::default(), clip_ask: None,
             tabs: vec![], cur: 0, tool: Tool::Select, fill: Some(Paint::Solid(Color::rgb8(58, 134, 255))), stroke: None, slot: Slot::Fill,
             cv: Default::default(), pn: Default::default(), proof: Proof::Off, outline: false, grid: false, magnet: crate::canvas::Magnet::load(), cycle: false, rulers: true, comb: false,
             scale_strokes: true, status: Default::default(), updates: crate::update::Updates::start(&cc.egui_ctx), dialog, gpu: Arc::new(Mutex::new(gpu)), build_ms: 0., tx, built,
@@ -499,6 +504,7 @@ impl App {
                 match svg_out::restore(&s) {
                     Ok(Some(pr)) if !pr.doc.layers.is_empty() && !pr.doc.boards.is_empty() && !pr.repo.branches.is_empty() => {
                         self.open_tab(Tab::new(pr.doc, pr.repo, Some(p.into())));
+                        self.recent = crate::recent::add(p);
                         return;
                     }
                     Err(e) => note = e + "\n\n",
@@ -507,6 +513,7 @@ impl App {
                 match svg_in::import_from(&s, p.parent()) {
                     Ok((d, w)) => {
                         self.open_tab(Tab::new(d, Repo::default(), Some(p.into())));
+                        self.recent = crate::recent::add(p);
                         if !w.is_empty() || !note.is_empty() {
                             self.error(tr("ui.opened_with_warnings"), format!("{note}{}", w.join("\n")));
                         }
@@ -571,6 +578,7 @@ impl App {
         let t = self.tab();
         t.path = Some(p.clone());
         t.dirty = false;
+        self.recent = crate::recent::add(&p);
         self.say(trf("ui.saved_to", &[p.display().to_string()]));
         true
     }
@@ -620,6 +628,59 @@ impl App {
         if cut {
             self.change(tr("ui.cut"), |d| ops::delete(d, &ids));
         }
+    }
+    /// Un documento dall'elenco dei recenti: se è già aperto si passa alla sua scheda.
+    fn open_recent(&mut self, p: &Path) {
+        if let Some(i) = self.tabs.iter().position(|t| t.path.as_deref().is_some_and(|q| crate::recent::same(&std::path::absolute(q).unwrap_or(q.into()), p))) {
+            self.deco_finish();
+            self.cv.reset();
+            return self.cur = i;
+        }
+        if !p.exists() {
+            self.recent = crate::recent::forget(Some(p));
+            return self.error(tr("ui.open"), trf("ui.recent_missing", &[p.display().to_string()]));
+        }
+        self.open(p);
+    }
+    /// Incolla quello che c'è negli appunti del sistema: testo e disegni, immagini, file d'immagine.
+    pub fn paste_any(&mut self) {
+        if self.clip_ask.is_none() { self.clip_ask = Some(crate::clip::ask()) }
+    }
+    fn paste_poll(&mut self, ctx: &egui::Context) {
+        use crate::clip::Got;
+        use std::sync::mpsc::TryRecvError;
+        let Some(r) = &self.clip_ask else { return };
+        let got = match r.try_recv() {
+            Ok(g) => g,
+            Err(TryRecvError::Empty) => { ctx.request_repaint_after(std::time::Duration::from_millis(15)); return }
+            Err(TryRecvError::Disconnected) => Got::Nothing,
+        };
+        self.clip_ask = None;
+        match got {
+            Got::Text(s) => self.paste(&s),
+            Got::Image(b) => self.paste_image(b),
+            Got::Files(v) => for p in v { match std::fs::read(&p) { Ok(b) => self.paste_image(b), Err(e) => self.error(tr("ui.paste"), trf("ui.cannot_read", &[p.display().to_string(), e.to_string()])) } },
+            Got::Closed if self.clip.is_some() => self.paste(""),
+            Got::Nothing | Got::Closed => self.say(tr("ui.paste_nothing")),
+        }
+    }
+    /// Al centro della vista, un pixel per unità; se è più grande della pagina si rimpicciolisce fino a starci.
+    fn paste_image(&mut self, b: Vec<u8>) {
+        let mut n = match svg_in::image_node(b) { Ok(n) => n, Err(e) => return self.error(tr("ui.paste"), e) };
+        let Kind::Image(i) = &n.kind else { return };
+        let (w, h, mut c) = (i.w as f64, i.h as f64, self.cv.center);
+        let v = &self.t().doc.boards;
+        let vis = self.cv.vis;
+        let on = v.iter().find(|b| b.rect.contains(c)).or_else(|| {
+            // la vista è centrata fuori dalla pagina: si va al centro di quella che si vede
+            let b = v.iter().find(|b| b.rect.intersect(vis).area() > 0.)?;
+            c = b.rect.center();
+            Some(b)
+        });
+        let k = on.or(v.first()).map_or(1., |b| (b.rect.width() / w).min(b.rect.height() / h).min(1.));
+        n.xf = Affine::translate((c.x - w * k / 2., c.y - h * k / 2.)) * Affine::scale(k);
+        self.insert(tr("ui.paste"), n);
+        if k < 1. { self.say(trf("ui.pasted_smaller", &[format!("{:.0}", k * 100.)])) }
     }
     pub fn paste(&mut self, s: &str) {
         let mut pats = vec![];
@@ -671,6 +732,15 @@ impl App {
         if let Some(v) = self.change(label, |d| f(d, &s)) {
             self.tab().sel = v;
         }
+    }
+    /// Mette gli oggetti scelti sulla griglia prospettica, o li riporta piatti.
+    pub fn persp_toggle(&mut self) {
+        let s = self.t().sel.clone();
+        if s.is_empty() { return self.say(tr("ui.select_an_object_first")) }
+        let mut d = self.t().doc.clone();
+        if !crate::persp::toggle(&mut d, &s) { return self.say(tr("ui.persp_cannot")) }
+        d.persp.on = true;
+        self.change(tr("ui.perspective"), |o| *o = d);
     }
     /// Converte e passa al modo Tracciato: i nodi che compaiono mostrano che ha funzionato.
     pub fn convert_to_path(&mut self) {
@@ -769,6 +839,17 @@ impl App {
                 ui.set_min_width(260.);
                 if it(ui, tr("ui.new"), "Ctrl+N") { self.new_doc = Some(NewDoc::last()) }
                 if it(ui, tr("ui.open_ellipsis"), "Ctrl+O") { self.open_dialog() }
+                if !self.recent.is_empty() {
+                    ui.menu_button(tr("ui.open_recent"), |ui| {
+                        ui.set_min_width(220.);
+                        let v = self.recent.clone();
+                        for (p, n) in v.iter().zip(crate::recent::names(&v)) {
+                            if ui.add(egui::Button::new(n).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(p.display().to_string()).clicked() { ui.close_menu(); self.open_recent(p) }
+                        }
+                        ui.separator();
+                        if it(ui, tr("ui.recent_clear"), "") { self.recent = crate::recent::forget(None) }
+                    });
+                }
                 if it(ui, tr("ui.open_the_demo"), "") { self.open_tab(Tab::new(crate::demo::doc(), Repo::default(), None)) }
                 if !self.recover.is_empty() {
                     ui.menu_button(tr("ui.recover_from_autosave"), |ui| {
@@ -804,7 +885,7 @@ impl App {
                 let c = ui.ctx().clone();
                 if it(ui, tr("ui.cut"), "Ctrl+X") { self.copy(&c, true) }
                 if it(ui, tr("ui.copy"), "Ctrl+C") { self.copy(&c, false) }
-                if it(ui, tr("ui.paste"), "Ctrl+V") { self.paste("") }
+                if it(ui, tr("ui.paste"), "Ctrl+V") { self.paste_any() }
                 if it(ui, tr("ui.duplicate"), "Ctrl+D") { self.act(tr("ui.duplicate"), |d, s| Some(ops::duplicate(d, s, Vec2::new(12., 12.)))) }
                 if it(ui, tr("ui.create_linked_clone"), "Alt+D") { self.clone_sel() }
                 if it(ui, tr("ui.delete"), "Del") { self.delete() }
@@ -839,8 +920,7 @@ impl App {
                 if it(ui, tr("ui.pattern_from_selection"), "") { self.pattern_from_selection() }
                 if it(ui, tr("ui.text_flip"), "") { self.act(tr("ui.text_direction"), |d, s| ops::flip_text(d, s).ok()) }
                 if it(ui, tr("ui.text_on_selected_path"), "") { self.text_on_path() }
-                if it(ui, tr("ui.place_on_left_perspective_plane"), "") { self.act(tr("ui.perspective"), |d, s| { ops::place_in_perspective(d, s, false); None }) }
-                if it(ui, tr("ui.place_on_right_perspective_plane"), "") { self.act(tr("ui.perspective"), |d, s| { ops::place_in_perspective(d, s, true); None }) }
+                if it(ui, tr("ui.persp_toggle"), "") { self.persp_toggle() }
                 ui.separator();
                 if it(ui, tr("ui.trace_image"), "") { self.start_trace() }
                 if it(ui, tr("ui.unlock_and_show_all"), "") {
@@ -855,7 +935,7 @@ impl App {
                 ui.separator();
                 if it(ui, tr("ui.convert_to_path"), "Ctrl+Shift+C") { self.convert_to_path() }
                 if it(ui, tr("ui.expand_appearance_strokes_and_effects"), "") { self.act(tr("ui.expand"), |d, s| Some(ops::expand(d, s))) }
-                if it(ui, tr("ui.join_ends"), "Ctrl+J") { self.join() }
+                if it(ui, if self.joined() { tr("ui.unlink") } else { tr("ui.join_ends") }, "Ctrl+J") { self.join() }
                 if it(ui, tr("ui.fuse_nodes"), "Ctrl+Shift+J") { self.fuse() }
                 if it(ui, tr("ui.combine"), "Ctrl+K") { self.act(tr("ui.combine"), |d, s| ops::combine(d, s).map(|i| vec![i])) }
                 if it(ui, tr("ui.break_apart_subpaths"), "Ctrl+Shift+K") { self.split() }
@@ -992,9 +1072,18 @@ impl App {
         if self.tool == Tool::Node && !self.t().nsel.is_empty() {
             return self.delete_nodes();
         }
-        // zona di rete scelta: perde il colore, la rete resta
+        // zona di rete scelta: sparisce coi bordi che erano solo suoi, il resto della rete rimane
         if let (Tool::Node, Some(crate::richtext::Part::Face(id, k))) = (self.tool, self.part()) {
-            self.raw_change(tr("ui.net_clear_region"), |d| d.edit(id, |n| if let Kind::Net(n) = &mut n.kind { n.faces[k].paint = None }));
+            self.raw_change(tr("ui.net_delete_region"), |d| {
+                let mut empty = false;
+                d.edit(id, |n| {
+                    let bare = !n.style.iter().any(|s| s.visible && matches!(s.look, Look::Stroke(_)));
+                    if let Kind::Net(n) = &mut n.kind { n.drop_face(k, bare); empty = n.edges.is_empty() }
+                });
+                if empty { d.remove(id); }
+            });
+            self.face = None;
+            self.clean_sel();
             return;
         }
         if !self.delete_layers(false) { self.act(tr("ui.delete"), |d, s| { ops::delete(d, s); Some(vec![]) }) }
@@ -1130,12 +1219,14 @@ impl App {
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let ev = ctx.input(|i| i.events.clone());
+        let silent = self.silent.feed(&ev);
         // salvare deve funzionare anche mentre si scrive in un campo
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) { self.save(true); }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) { self.save(false); }
         if ctx.wants_keyboard_input() {
             return;
         }
+        if silent { self.paste_any() }
         for e in ev {
             match e {
                 // egui trasforma in «copia» anche Ctrl+Maiusc+C, e il tasto C non arriva mai
@@ -1286,7 +1377,7 @@ impl App {
             let x = modal(ctx, "tasti", tr("ui.shortcuts"), 400., |ui| drop(egui::ScrollArea::vertical().max_height(480.).show(ui, |ui| {
                 egui::Grid::new("tasti").striped(true).spacing([24., 6.]).show(ui, |ui| {
                     for t in icons::TOOLS.iter().filter(|t| !t.key.is_empty()) { ui.monospace(t.key); ui.label(tr(t.name)); ui.end_row(); }
-                    for (k, n) in [(tr("key.space"), tr("ui.pan_the_view")), (tr("ui.ctrl_wheel"), tr("ui.zoom")), ("Ctrl++  Ctrl+-", tr("ui.zoom")), ("Ctrl+0", tr("ui.fit_to_window")), ("Ctrl+G", tr("ui.group")), ("Ctrl+7", tr("ui.clipping_mask")), ("Ctrl+J", tr("ui.join_ends")), ("Ctrl+Shift+J", tr("ui.fuse_nodes")), ("Ctrl+Shift+E", tr("ui.export_as_title")), ("Ctrl+Alt+P", tr("ui.page_resize_title")), ("Ctrl+Shift+R", tr("ui.page_to_selection")), ("Alt+D", tr("ui.linked_clone")), (tr("ui.arrow_keys"), tr("ui.move_by_1_shift_10")), (tr("ui.ctrl_while_dragging"), tr("ui.suspends_snapping")), (tr("ui.ctrl_while_drawing"), tr("ui.locks_angles")), ("D", tr("ui.default_colors")), ("Tab", tr("ui.next_mode")), ("Q", tr("ui.toggle_lasso")), ("%", tr("ui.toggle_snap"))] { ui.monospace(crate::i18n::keys(k)); ui.label(n); ui.end_row(); }
+                    for (k, n) in [(tr("key.space"), tr("ui.pan_the_view")), (tr("ui.ctrl_wheel"), tr("ui.zoom")), ("Ctrl++  Ctrl+-", tr("ui.zoom")), ("Ctrl+0", tr("ui.fit_to_window")), ("Ctrl+G", tr("ui.group")), ("Ctrl+7", tr("ui.clipping_mask")), ("Ctrl+J", tr("ui.join_ends")), ("Ctrl+Shift+J", tr("ui.fuse_nodes")), ("Ctrl+Shift+E", tr("ui.export_as_title")), ("Ctrl+Alt+P", tr("ui.page_resize_title")), ("Ctrl+Shift+R", tr("ui.page_to_selection")), ("Alt+D", tr("ui.linked_clone")), (tr("ui.arrow_keys"), tr("ui.move_by_1_shift_10")), (tr("ui.ctrl_while_dragging"), tr("ui.suspends_snapping")), (tr("ui.shift_while_drawing"), tr("ui.locks_angles")), ("D", tr("ui.default_colors")), ("Tab", tr("ui.next_mode")), ("Q", tr("ui.toggle_lasso")), ("%", tr("ui.toggle_snap"))] { ui.monospace(crate::i18n::keys(k)); ui.label(n); ui.end_row(); }
                 });
             })));
             if x { self.keys = false }
@@ -1316,6 +1407,7 @@ impl eframe::App for App {
             self.quit = true;
             self.closing = self.tabs.iter().position(|t| t.dirty);
         }
+        self.paste_poll(ctx);
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
             if let Some(p) = f.path {
                 self.open(&p);
