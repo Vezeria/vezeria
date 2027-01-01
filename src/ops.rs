@@ -168,7 +168,10 @@ pub fn doc_path(d: &Doc, id: Id) -> Option<BezPath> {
     node_path(d, n).map(|b| p * n.xf * b)
 }
 pub fn world_style(n: &Node, a: Affine) -> Style {
-    let mut s = n.style.clone();
+    moved_style(&n.style, a)
+}
+pub fn moved_style(s: &Style, a: Affine) -> Style {
+    let mut s = s.clone();
     let k = a.determinant().abs().sqrt();
     for i in &mut s {
         i.paint_mut().transform(a);
@@ -800,8 +803,15 @@ pub fn settle(d: &mut Doc, drag: &[Id]) -> Vec<String> {
     crate::persp::settle(d);
     e
 }
-/// Costruttore di forme: unisce le regioni toccate e le sottrae agli originali.
+/// Costruttore di forme: unisce le zone toccate e le toglie alle altre figure.
 pub fn shape_build(d: &mut Doc, sel: &[Id], pts: &[Point], erase: bool) -> Option<Vec<Id>> {
+    let p = crate::build::Plan::new(d, (0, 0, sel.to_vec(), true));
+    let mut z = vec![];
+    for q in pts { if let Some(k) = p.zone_at(*q) { if !z.contains(&k) { z.push(k) } } }
+    p.merge(d, &z, erase)
+}
+/// Lo stesso quando c'è di mezzo una rete: la zona presa diventa una sua regione.
+pub fn shape_build_net(d: &mut Doc, sel: &[Id], pts: &[Point], erase: bool) -> Option<Vec<Id>> {
     let ids: Vec<Id> = tops(d, sel).into_iter().filter(|i| doc_path(d, *i).is_some()).collect();
     let ps: Vec<geom::Poly> = ids.iter().map(|i| geom::to_poly(&doc_path(d, *i).unwrap(), false)).collect();
     // di una rete contano le singole regioni
@@ -856,37 +866,7 @@ pub fn shape_build(d: &mut Doc, sel: &[Id], pts: &[Point], erase: bool) -> Optio
         }
         return Some(out);
     }
-    let top = *ids.iter().zip(&ps).rev().find(|(_, q)| geom::poly_contains(q, pts[0])).map(|x| x.0)?;
-    let (tn, tw) = d.find(top).map(|(n, p)| (n.clone(), p * n.xf))?;
-    let st = world_style(&tn, tw);
-    let mut out = vec![];
-    let last = *ids.last()?;
-    let pw = d.parent_world(last);
-    let new = Node { xf: pw.inverse(), ..Node::new(tr("ui.shape"), Kind::Path(bez_to_subs(&geom::refit(&acc))), st) };
-    for (id, p) in ids.iter().zip(&ps) {
-        if geom::boolean(p, &acc, Op::Intersect).is_empty() {
-            out.push(*id);
-            continue;
-        }
-        let r = geom::boolean(p, &acc, Op::Difference);
-        if geom::poly_area(&r).abs() < geom::poly_area(p).abs() * 1e-5 {
-            if *id == last && !erase {
-                continue;
-            }
-            d.remove(*id);
-        } else {
-            set_doc_path(d, *id, &geom::refit(&r));
-            out.push(*id);
-        }
-    }
-    if !erase {
-        out.push(new.id);
-        d.siblings(last, |v, i| v.insert(i + 1, new.into()));
-        if !out.contains(&last) {
-            d.remove(last);
-        }
-    }
-    Some(out)
+    None
 }
 pub fn set_doc_path(d: &mut Doc, id: Id, b: &BezPath) {
     let inv = d.world(id).inverse();

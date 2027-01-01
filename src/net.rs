@@ -219,6 +219,15 @@ impl Network {
         e.finish(self);
         true
     }
+    /// Toglie dei bordi: le regioni ai due lati diventano una.
+    pub fn drop_edges(&mut self, v: &[usize]) {
+        let mut v: Vec<usize> = v.iter().copied().filter(|i| *i < self.edges.len()).collect();
+        v.sort();
+        v.dedup();
+        let mut e = Edit::new(self);
+        for i in v.into_iter().rev() { self.edges.remove(i); e.own.remove(i); }
+        e.finish(self);
+    }
     /// Toglie dei nodi ricollegando i loro vicini.
     pub fn drop_verts(&mut self, v: &[usize]) {
         let mut e = Edit::new(self);

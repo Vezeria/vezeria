@@ -578,7 +578,10 @@ pub fn as_net(doc: &Doc, n: &Node, path: &BezPath, style: &Style) -> Option<Netw
     let p = top.map(|s| { let mut p = s.paint().clone(); if s.opacity < 1. { p.colors_mut().into_iter().for_each(|c| c.a *= s.opacity) } p });
     // di un grafo ogni pezzo è una zona del suo colore
     if let Kind::Graph(g) = &n.kind {
-        let v: Vec<(BezPath, Option<Paint>)> = g.eval(&|id| crate::scene::obj_path(doc, id)).into_iter().map(|i| (n.xf * i.path, if p.is_some() { i.color.map(Paint::Solid).or(p.clone()) } else { None })).collect();
+        let v: Vec<(BezPath, Option<Paint>)> = g.eval(&|id| crate::scene::obj_items(doc, id)).into_iter().map(|i| {
+            let fill = i.look(&n.style).into_iter().rev().find(|s| s.visible && matches!(s.look, Look::Fill { .. })).map(|s| { let mut p = s.paint().clone(); if i.style.is_some() { p.transform(n.xf) } p });
+            (n.xf * i.path, fill)
+        }).collect();
         if v.len() > 1 && v.len() <= 200 { let net = geom::build_network(&v); if net.edges.len() <= 3000 { return (!net.edges.is_empty()).then_some(net) } }
     }
     netops::overlay(&[Layer::shape(path, matches!(top.map(|s| &s.look), Some(Look::Fill { evenodd: true, .. })), p)], &Rule::Union)

@@ -47,6 +47,8 @@ pub struct Field<'a> {
     pub grid: Option<f64>,
     /// la griglia attira solo sugli incroci
     pub crossings: bool,
+    /// Allineamenti della penna, indipendenti dallo scatto al passo della griglia.
+    pub pen_grid: Option<&'a PerspGrid>,
     pub persp: Option<(&'a PerspGrid, f64)>,
 }
 type Hit = Option<(f64, f64, Option<Point>)>;
@@ -63,7 +65,7 @@ impl Field<'_> {
     fn level(&self, v: f64, y: bool, tol: f64) -> Hit {
         let list = if y { self.bounds.1 } else { self.bounds.0 };
         let mut b: Hit = Self::near(v, list, tol).map(|t| ((t - v).abs(), t, None));
-        if self.align {
+        if self.align && self.pen_grid.is_none() {
             for p in self.own.iter().chain(&self.last) {
                 let t = if y { p.y } else { p.x };
                 // a pari distanza si mostra il nodo: dice da dove viene l'allineamento
@@ -126,6 +128,7 @@ impl Field<'_> {
                 None => Aim { p, what: Some(EDGE), ..Default::default() },
             });
         }
+        if let Some(hit) = self.projected(q, None) { return Some(hit) }
         // 4. allineamenti; l'asse libero può seguire la griglia
         if lx.is_some() || ly.is_some() {
             let p = Point::new(lx.map(|h| h.1).or(self.rung(q.x)).unwrap_or(q.x), ly.map(|h| h.1).or(self.rung(q.y)).unwrap_or(q.y));
@@ -139,11 +142,54 @@ impl Field<'_> {
             _ => None,
         }
     }
+    /// Sul pavimento entrambe le direzioni convergono, sulle pareti una resta verticale.
+    fn projected(&self, q: Point, ray: Option<Vec2>) -> Option<Aim> {
+        let g = self.pen_grid?;
+        if !self.align { return None }
+        let (side, _) = Self::surface(g, q)?;
+        let vp = if (side == Side::Left) != g.inside { g.left } else { g.right };
+        let axes = if side == Side::Floor { [Some(g.left), Some(g.right)] } else { [Some(vp), None] };
+        let tol = ALIGN / self.zoom;
+        let mut hits = [None, None];
+        // Anche gli spigoli delle figure già disegnate danno la quota della nuova parete.
+        // Escludiamo centri e punti medi, che creerebbero allineamenti aggiuntivi.
+        let vertices = self.points.iter().filter(|(_, kind)| *kind == POINT).map(|(p, _)| p);
+        for a in vertices.chain(&self.own).chain(&self.last).copied() {
+            for (hit, target) in hits.iter_mut().zip(axes) {
+                let dir = target.map_or(Vec2::new(0., 1.), |v| v - a);
+                if dir.hypot() < 1e-8 { continue }
+                let u = dir.normalize();
+                let p = if let Some(r) = ray {
+                    let k = r.cross(u);
+                    if k.abs() < 1e-8 { continue }
+                    q + r * ((a - q).cross(u) / k)
+                } else { a + u * (q - a).dot(u) };
+                let d = (p - q).hypot();
+                if d < tol && (Some(a) == self.last || hit.is_none_or(|(best, _, _, _)| d <= best)) {
+                    *hit = Some((d, a, u, p));
+                }
+            }
+        }
+        if let [Some((_, a, u, _)), Some((_, b, v, _))] = hits {
+            let k = u.cross(v);
+            if ray.is_none() && a != b && k.abs() > 1e-8 {
+                let p = a + u * ((b - a).cross(v) / k);
+                if (p - q).hypot() < NEAR / self.zoom {
+                    return Some(Aim { p, from: vec![a, b], ..Default::default() })
+                }
+            }
+        }
+        let (_, a, _, p) = hits.into_iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some(Aim { p, from: vec![a], ..Default::default() })
+    }
+    fn surface(g: &PerspGrid, q: Point) -> Option<(Side, (f64, f64))> {
+        let side = if q.x < g.origin.x { Side::Left } else { Side::Right };
+        g.find(side, q, 0.).filter(|c| c.1 >= 0.).map(|c| (side, c)).or_else(|| Some((Side::Floor, g.find(Side::Floor, q, 0.)?)))
+    }
     /// Griglia prospettica: l'incrocio più vicino, o almeno una riga, sul piano che si vede lì.
     fn wall(&self, q: Point) -> Option<Point> {
         let (g, k) = self.persp?;
-        let side = if q.x < g.origin.x { Side::Left } else { Side::Right };
-        let (s, (x, y)) = g.find(side, q, 0.).filter(|c| c.1 >= 0.).map(|c| (side, c)).or_else(|| Some((Side::Floor, g.find(Side::Floor, q, 0.)?)))?;
+        let (s, (x, y)) = Self::surface(g, q)?;
         let (a, b) = ((x / k).round() * k, (y / k).round() * k);
         let d = |p: Point| (p - q).hypot() * self.zoom;
         let p = g.on(s, a, b, 0.);
@@ -168,7 +214,10 @@ impl Field<'_> {
         }
         let l = Line::new(a + u * (s0 - 2. * NEAR / z).max(0.), a + u * (s0 + 2. * NEAR / z));
         for h in self.segs(base, NEAR / z).iter().flat_map(|s| s.intersect_line(l)) { let p = l.eval(h.line_t); add(3, SIDE, (p - a).dot(u), Aim { p, what: Some(EDGE), ..Default::default() }) }
-        let own = |y: bool| self.own.iter().filter(move |_| self.align).map(move |p| (if y { p.y } else { p.x }, y, Some(*p)));
+        if let Some(hit) = self.projected(base, Some(u)) {
+            add(4, ALIGN, (hit.p - a).dot(u), hit);
+        }
+        let own = |y: bool| self.own.iter().filter(move |_| self.align && self.pen_grid.is_none()).map(move |p| (if y { p.y } else { p.x }, y, Some(*p)));
         let all = self.bounds.0.iter().map(|v| (*v, false, None)).chain(self.bounds.1.iter().map(|v| (*v, true, None))).chain(own(false)).chain(own(true));
         for (v, y, from) in all {
             if let Some((s, p)) = at(v, y) { add(4, ALIGN, s, Aim { p, what: None, lines: if y { (None, Some(v)) } else { (Some(v), None) }, from: from.into_iter().collect() }) }
@@ -237,6 +286,59 @@ mod tests {
             let f = Field { zoom: 1., persp: Some((&g, 50.)), ..Default::default() };
             for (s, x, y) in [(Side::Left, 100., 150.), (Side::Right, 150., 50.)] { let t = g.on(s, x, y, 0.); assert!(close(f.snap(t + Vec2::new(3., -3.)).unwrap().p, t)) }
         }
+    }
+    #[test]
+    fn pen_wall_alignment() {
+        for inside in [false, true] {
+            let g = PerspGrid { on: true, left: p(-300., 200.), right: p(1100., 200.), origin: p(400., 500.), inside };
+            for side in [Side::Left, Side::Right] {
+                let a = g.on(side, 50., 100., 0.);
+                let b = g.on(side, 200., 100., 0.);
+                let mut f = Field { zoom: 1., align: true, last: Some(a), pen_grid: Some(&g), ..Default::default() };
+                let normal = Vec2::new(a.y - b.y, b.x - a.x).normalize();
+                let hit = f.snap(b + normal * 3.).unwrap();
+                assert!(close(hit.p, b));
+                assert_eq!(hit.from, [a]);
+                assert_eq!(hit.lines, (None, None));
+                assert!(f.snap(p(b.x, a.y)).is_none());
+                assert!(close(f.snap(p(a.x + 2., a.y - 60.)).unwrap().p, p(a.x, a.y - 60.)));
+                f.pen_grid = None;
+                assert_eq!(f.snap(p(b.x, a.y)).unwrap().lines.1, Some(a.y));
+            }
+        }
+    }
+    #[test]
+    fn pen_completes_wall_from_existing_corner() {
+        let g = PerspGrid { on: true, left: p(-300., 200.), right: p(1100., 200.), origin: p(400., 500.), inside: false };
+        let old = g.on(Side::Left, 50., 40., 0.);
+        let top = g.on(Side::Left, 300., 200., 0.);
+        let corner = g.on(Side::Left, 300., 40., 0.);
+        let points = [(old, POINT), (corner + Vec2::new(1., -40.), POINT)];
+        let f = Field { zoom: 1., align: true, points: &points, last: Some(top), pen_grid: Some(&g), ..Default::default() };
+        let q = corner + Vec2::new(2., 3.);
+        let hit = f.snap(q).unwrap();
+        assert!(close(hit.p, corner));
+        assert_eq!(hit.from, [old, top]);
+        assert!(close(f.along(top, Vec2::new(0., 1.), q).p, corner));
+        let mid = [(old, MIDDLE)];
+        let f = Field { points: &mid, ..f };
+        assert_eq!(f.snap(q).unwrap().from, [top]);
+    }
+    #[test]
+    fn pen_floor_alignment() {
+        let g = PerspGrid { on: true, left: p(-300., 200.), right: p(1100., 200.), origin: p(400., 500.), inside: false };
+        let a = g.show(-100., 0., 0.);
+        let b = g.show(0., -100., 0.);
+        let target = g.show(-100., -100., 0.);
+        let mut f = Field { zoom: 2., align: true, own: vec![a], last: Some(b), pen_grid: Some(&g), ..Default::default() };
+        let hit = f.snap(target + Vec2::new(1., 1.)).unwrap();
+        assert_eq!(hit.from.len(), 2);
+        assert!(close(hit.p, target));
+        assert!(f.snap(target + Vec2::new(0., 10.)).is_none());
+        let ray = Vec2::new(0., 1.);
+        assert!(close(f.along(target - ray * 100., ray, target + ray).p, target));
+        f.align = false;
+        assert!(f.snap(target).is_none());
     }
     /// Il tracciato che si sta disegnando: chiudere, allinearsi, proseguire dritti.
     #[test]

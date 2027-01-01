@@ -1,23 +1,42 @@
 **This is an alpha.** Keep a copy of your originals: `Ctrl+S` overwrites the open file.
 
-## New in 0.1.5
+## New in 0.1.7
 
-- **Tidy shapes, new *Standardize* checkbox:** for logos, icons and letters traced by hand. It rebuilds the drawing with straight lines and true circular arcs, and restores the symmetry, tangents, equal radii, even stroke widths and shared centers it finds. If the logo is made of several shapes, select or group them first. It measures how thick the strokes are and makes equal the ones that were meant to be, keeps small details, and looks at where you clicked a corner and where you drew a curve. It does not recognize existing logos, and it cannot guess details you did not draw. Off by default.
-- **Blend, networks and holes:** a shared-edge network keeps its regions along the way, each one fading to the color it meets on the other side. A hole with no counterpart closes up, and two holes that meet one merge into it. When the number of parts changes, the shape stays one soft mass that splits, or comes together, like a drop. When the other shape has a freeform gradient, the borders between regions melt and their colors become points of the gradient.
-- **Blend, also fixed:** procedural graphs can be blended, open filled shapes no longer collapse halfway, and gradients of different kinds cross-fade smoothly.
-- **Open paths made of a single curve** now show their fill.
-- **Morph: one in-between shape** (right-click two shapes): the new shape appears with a slider under it that sets which of the two it looks like more. *Accept* keeps it, a click elsewhere brings the two shapes back.
-- **Open recent:** the last ten documents, in the *File* menu.
-- **Paste images:** a screenshot or a picture copied from another program, with `Ctrl+V`. If it is larger than the page, it is reduced to fit.
-- **Split into separate paths** keeps the holes of each shape. *Split the holes*, in the right-click menu, detaches them.
-- **Icons with open outlines:** many SVG icons do not say that their outlines are closed. They now open as closed shapes, so *Standardize* and the other tools work on them.
-- **Star:** `Alt` keeps it upright while you draw.
-- **Pen, more precise:** a mark shows where the point will land before you click: on a point, a center, a middle, a crossing, an edge, or in line with the points already placed. When more targets are close, the order is always the same: points, guides, edges, alignment, grid. Handles snap too.
-- **Changed keys while drawing:** `Shift` is now 15° steps (it was 45°), `Ctrl` only suspends snapping, and with the Pen `Alt` goes straight on along the tangent. Hold `Alt`, or tap it once and click: on Linux desktops where `Alt`+click moves the window, tapping always works.
-- **Knife, rebuilt:** a cut goes from one edge to another. A red dot shows where it starts, a red line shows the cut, and a click makes it; dragging works too. `Shift` keeps the line at fixed angles. Curves stay exactly as they were and the pieces fit together with no gap. Cutting from the outside of a ring to its hole opens it.
-- **Perspective grid, rebuilt:** two views, *Outer corner* (a building from outside) and *Inner corner* (a room from inside). With the tool active, double-click or right-click a shape and choose *Put in perspective*; do it again to move it to the other wall or the floor, or to take it out. Dragging slides it along the wall, and its edges snap to the grid and to the other shapes there, with the same magnet as the normal grid (hold `Ctrl` to suspend it). Moving the grid takes everything with it. *Properties* shows the side and X, Y, Z. Shapes and text only: convert networks and charts to paths first.
-- **Disconnect:** with the Node tool, choose two nodes that already share a segment and *Connect* becomes *Disconnect* (`Ctrl+J`). It works on networks and on paths.
-- **Networks, Delete:** with the Node tool, deleting a region now removes it together with the edges nobody else uses, instead of leaving empty outlines. Use *None* in the Color panel to only clear its color.
+**PDF and .ai files open** as objects you can edit, from *File > Open*, *Place* or by dropping them on the window:
+
+- **Paths, strokes, gradients, patterns, clips, images, opacity and blend modes** become their Vezeria equivalents. CMYK and spot colors keep their values.
+- **Illustrator layers** stay layers. In a PDF with more pages you choose which ones to open, and each becomes an artboard.
+- **Text stays editable** when its font is installed. Otherwise it becomes outlines, and a message names the missing fonts.
+- **Your file is not touched:** saving creates an SVG.
+
+**Shape builder, rewritten.** It has two modes:
+
+- **Remove lines:** click a piece of line, or drag across several. Each one disappears from one crossing to the next, and red shows what goes. Made for logos built from circles.
+- **Merge regions:** drag across closed regions to make them one shape; `Alt` deletes them.
+
+Curves stay exact, each drag is one step in the history, and you no longer need to select the shapes first. Before, every use recalculated the shapes and filled them with extra nodes, which could freeze the program.
+
+## Also new since 0.1.5
+
+**Color:**
+
+- **HSB picker:** H, S and B as numbers, a larger picker in its own window, recent colors, and a button that copies the HEX code. The edge under the panel can be dragged to make it taller.
+- **Color harmonies and palette generator**, in *Swatches*: eight schemes from the active color, adjustable on a wheel, and random palettes where you can lock the colors to keep. One click adds them to the swatches.
+- **Patterns** have their own tab, between *Swatches* and *Gradient*.
+
+**Eyedropper on images:** clicking a picture now takes the color under the cursor, with the magnifier, even when the picture is selected or locked. Before, nothing happened.
+
+**Pen in perspective:** with the perspective grid on, new points line up with the earlier ones along the directions of the wall or the floor.
+
+**Effects, *Repeat on a grid*:** rows and columns of a shape, with the gap between the copies. *Shift* moves each row or column by a constant step, for diagonals and slanted grids; *Alternate horizontally* or *vertically* moves every other line by half a step, like bricks. One column or one row works too, so this replaces *Repeat in a line*; documents that use it still open and stay editable.
+
+Procedural graphs, *Document object* node:
+
+- **Groups and networks** can be repeated too. They were missing from the list.
+- **Copies look like the object:** they keep its colors, strokes, rotation and size. Before, only its outline was used, filled with the color of the graph, so a line gave nothing visible. *Color sequence* still recolors them.
+- **The panel tells you** when no object is chosen yet.
+
+Graphs made in 0.1.5 or earlier with a document object may change color: the copies now take the one of the object.
 
 Coming from 0.1.0? Download it by hand this time: that version cannot update itself.
 

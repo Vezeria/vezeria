@@ -27,6 +27,47 @@ fn fonts() -> &'static Fonts {
 pub fn families() -> &'static [String] {
     &fonts().names
 }
+/// Il carattere installato con questo nome PostScript: famiglia, peso, corsivo.
+pub fn by_postscript(name: &str) -> Option<(String, u16, bool)> {
+    // «Arial,Bold» e «Arial-BoldMT» sono lo stesso carattere
+    let bare = |s: &str| {
+        let n = s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        match ["arial", "timesnewroman", "couriernew"].iter().find(|f| n.starts_with(**f)) { Some(f) => { let r = &n[f.len()..]; format!("{f}{}", r.strip_prefix("ps").unwrap_or(r).trim_end_matches("mt")) } None => n }
+    };
+    let n = bare(name);
+    let n = match n.as_str() { "helvetica" => "arial", "helveticabold" => "arialbold", "helveticaoblique" => "arialitalic", "timesroman" => "timesnewroman", "courier" => "couriernew", o => o };
+    let f = fonts().db.faces().find(|f| bare(&f.post_script_name) == n)?;
+    let r = (f.families.first()?.0.clone(), f.weight.0, f.style != Style::Normal);
+    // dev'essere proprio quello che si otterrebbe scegliendo famiglia e peso dal pannello
+    let q = Query { families: &[Family::Name(&r.0)], weight: Weight(r.1), style: if r.2 { Style::Italic } else { Style::Normal }, ..Default::default() };
+    (fonts().db.query(&q) == Some(f.id)).then_some(r)
+}
+/// Il carattere installato più vicino a uno che manca: stesso nome, poi stessa famiglia, poi uno che abbia quelle lettere.
+pub fn stand_in(names: &[&str], weight: u16, italic: bool, must: Option<char>) -> Option<(Arc<Vec<u8>>, u32)> {
+    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let f = fonts();
+    let data = |id: ID| f.db.with_face_data(id, |d, i| (Arc::new(d.to_vec()), i));
+    for n in names { if let Some(k) = f.db.faces().find(|k| bare(&k.post_script_name) == bare(n)) { return data(k.id) } }
+    let style = if italic { Style::Italic } else { Style::Normal };
+    for n in names {
+        let n = bare(n);
+        let like = [("arial", "Liberation Sans"), ("helvetica", "Liberation Sans"), ("timesnewroman", "Liberation Serif"), ("courier", "Liberation Mono")];
+        let fam = f.names.iter().filter(|m| m.len() > 3 && n.starts_with(&bare(m))).max_by_key(|m| m.len()).map(|s| s.as_str()).or_else(|| like.iter().find(|l| n.starts_with(l.0)).map(|l| l.1));
+        let Some(fam) = fam else { continue };
+        let heavy = if n.contains("bold") { 700 } else { weight };
+        if let Some(id) = f.db.query(&Query { families: &[Family::Name(fam)], weight: Weight(heavy), style, ..Default::default() }) { return data(id) }
+    }
+    // per cinese, giapponese e coreano serve un carattere che abbia anche numeri e parentesi
+    static ASIAN: OnceLock<Mutex<HashMap<(char, bool), Option<ID>>>> = OnceLock::new();
+    let c = must?;
+    let heavy = weight >= 600;
+    let id = *ASIAN.get_or_init(Default::default).lock().unwrap().entry((c, heavy)).or_insert_with(|| {
+        let mut v: Vec<&fontdb::FaceInfo> = f.db.faces().filter(|k| k.style == Style::Normal).collect();
+        v.sort_by_key(|k| (k.monospaced, k.weight.0.abs_diff(if heavy { 700 } else { 400 })));
+        v.into_iter().find(|k| f.db.with_face_data(k.id, |d, i| rustybuzz::ttf_parser::Face::parse(d, i).is_ok_and(|a| [c, '5', '(', 'A'].iter().all(|c| a.glyph_index(*c).is_some()))).unwrap_or(false)).map(|k| k.id)
+    });
+    data(id?)
+}
 pub const DEFAULT: &str = "Ubuntu";
 pub fn default_family() -> String {
     let n = families();

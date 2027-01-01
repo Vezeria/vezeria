@@ -73,6 +73,22 @@ pub struct Graph {
 pub struct Item {
     pub path: BezPath,
     pub color: Option<Color>,
+    /// aspetto proprio, di un oggetto del documento; altrimenti vale quello del grafo
+    pub style: Option<Style>,
+}
+impl Item {
+    fn moved(&self, a: Affine) -> Item {
+        Item { path: a * self.path.clone(), color: self.color.clone(), style: self.style.as_ref().map(|s| crate::ops::moved_style(s, a)) }
+    }
+    /// Come si vede, dentro un grafo con aspetto `own`.
+    pub fn look(&self, own: &Style) -> Style {
+        let mut s = self.style.as_ref().unwrap_or(own).clone();
+        if let Some(c) = &self.color {
+            let fills = s.iter().any(|s| s.visible && matches!(s.look, Look::Fill { .. }));
+            s.iter_mut().filter(|s| !fills || matches!(s.look, Look::Fill { .. })).for_each(|s| *s.paint_mut() = Paint::Solid(c.clone()));
+        }
+        s
+    }
 }
 pub type Geo = Vec<Item>;
 const MAX: usize = 4000;
@@ -126,7 +142,7 @@ impl Graph {
         }
         false
     }
-    pub fn eval(&self, obj: &dyn Fn(Id) -> Option<BezPath>) -> Geo {
+    pub fn eval(&self, obj: &dyn Fn(Id) -> Option<Geo>) -> Geo {
         let mut c = HashMap::new();
         self.nodes.iter().find(|n| n.op == GOp::Output)
             .and_then(|n| n.geo_in[0]).map(|i| self.geo(i, obj, &mut c, 0)).unwrap_or_default()
@@ -149,20 +165,20 @@ impl Graph {
     fn vals(&self, n: &GNode, d: u32) -> Vec<f64> {
         n.vals.iter().zip(&n.num_in).map(|(v, i)| i.map(|i| self.num(i, d + 1)).unwrap_or(*v)).collect()
     }
-    fn geo(&self, id: Id, obj: &dyn Fn(Id) -> Option<BezPath>, cache: &mut HashMap<Id, Geo>, d: u32) -> Geo {
+    fn geo(&self, id: Id, obj: &dyn Fn(Id) -> Option<Geo>, cache: &mut HashMap<Id, Geo>, d: u32) -> Geo {
         if let Some(g) = cache.get(&id) {
             return g.clone();
         }
         let Some(n) = self.get(id).filter(|_| d < 64) else { return vec![] };
         let v = self.vals(n, d);
         let ins: Vec<Geo> = n.geo_in.iter().map(|i| i.map(|i| self.geo(i, obj, cache, d + 1)).unwrap_or_default()).collect();
-        let one = |p: BezPath| vec![Item { path: p, color: None }];
-        let map = |f: &dyn Fn(&BezPath) -> BezPath| ins[0].iter().map(|i| Item { path: f(&i.path), color: i.color.clone() }).collect::<Geo>();
+        let one = |p: BezPath| vec![Item { path: p, color: None, style: None }];
+        let map = |f: &dyn Fn(&BezPath) -> BezPath| ins[0].iter().map(|i| Item { path: f(&i.path), ..i.clone() }).collect::<Geo>();
         let rep = |k: usize, f: &dyn Fn(usize) -> Affine| {
             let k = k.min(MAX / ins[0].len().max(1));
             (0..k).flat_map(|i| {
                 let a = f(i);
-                ins[0].iter().map(move |g| Item { path: a * g.path.clone(), color: g.color.clone() })
+                ins[0].iter().map(move |g| g.moved(a))
             }).collect::<Geo>()
         };
         let bb = |g: &Geo| g.iter().map(|i| path_bbox(&i.path)).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
@@ -178,10 +194,10 @@ impl Graph {
                 Node::new("", Kind::Star { cx: 0., cy: 0., n: v[0].clamp(3., 500.) as u32, r1: v[1], r2: v[2], rot: 0., poly: false }, vec![])
                     .base_path().unwrap(),
             ),
-            GOp::Object => n.object.and_then(obj).map(one).unwrap_or_default(),
+            GOp::Object => n.object.and_then(obj).unwrap_or_default(),
             GOp::Transform => {
                 let a = Affine::translate((v[0], v[1])) * Affine::rotate(v[2].to_radians()) * Affine::scale(v[3] / 100.);
-                map(&|p| a * p.clone())
+                ins[0].iter().map(|i| i.moved(a)).collect()
             }
             GOp::RepeatLinear => rep(cnt(v[0]), &|i| {
                 let i = i as f64;
@@ -198,8 +214,8 @@ impl Graph {
             GOp::Boolean => {
                 let u = |g: &Geo| g.iter().fold(vec![], |a, i| geom::boolean(&a, &geom::to_poly(&i.path, false), Op::Union));
                 let op = [Op::Union, Op::Difference, Op::Intersect, Op::Xor][(v[0] as usize).min(3)];
-                let color = ins[0].first().and_then(|i| i.color.clone());
-                vec![Item { path: geom::poly_path(&geom::boolean(&u(&ins[0]), &u(&ins[1]), op)), color }]
+                let (color, style) = ins[0].first().map(|i| (i.color.clone(), i.style.clone())).unwrap_or_default();
+                vec![Item { path: geom::poly_path(&geom::boolean(&u(&ins[0]), &u(&ins[1]), op)), color, style }]
             }
             GOp::Offset => map(&|p| geom::offset(p, v[0])),
             GOp::Roughen => map(&|p| geom::apply_effect(p, &Effect::Roughen { size: v[0], detail: v[1], seed: v[2] as u32 })),
@@ -214,7 +230,7 @@ impl Graph {
             GOp::Colorize => {
                 let (a, b) = (Color::rgb8(v[0] as u8, v[1] as u8, v[2] as u8), Color::rgb8(v[3] as u8, v[4] as u8, v[5] as u8));
                 let m = (ins[0].len().max(2) - 1) as f32;
-                ins[0].iter().enumerate().map(|(i, g)| Item { path: g.path.clone(), color: Some(a.lerp(&b, i as f32 / m)) }).collect()
+                ins[0].iter().enumerate().map(|(i, g)| Item { color: Some(a.lerp(&b, i as f32 / m)), ..g.clone() }).collect()
             }
             GOp::Merge => ins.concat(),
         };
@@ -253,5 +269,30 @@ mod tests {
         // tolta anche la stella non resta niente da disegnare, ma il grafo c'è
         g.remove(ids[0]);
         assert!(g.get(ids[2]).unwrap().geo_in[0].is_none() && g.eval(&|_| None).is_empty());
+    }
+    /// Un gruppo con una linea, girato: le copie hanno i suoi colori, i suoi contorni e il suo verso.
+    #[test]
+    fn document_objects_keep_their_look() {
+        let red = Paint::Solid(Color::rgb8(200, 0, 0));
+        let a = Node::new("a", Kind::Path(bez_to_subs(&Rect::new(300., 300., 340., 310.).to_path(0.1))), vec![AppItem::fill(red.clone())]);
+        let mut line = BezPath::new();
+        line.move_to((300., 320.));
+        line.line_to((340., 320.));
+        let b = Node::new("b", Kind::Path(bez_to_subs(&line)), vec![AppItem::stroke(Stroke::new(Color::rgb8(200, 0, 0), 4.))]);
+        let mut group = Node::group("g", vec![a.into(), b.into()], false);
+        group.xf = Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(2.);
+        let id = group.id;
+        let mut d = Doc::new(800., 600.);
+        let l = d.layers[0].id;
+        crate::ops::add(&mut d, l, group);
+        let (mut o, mut r, mut out) = (GNode::new(GOp::Object, [0., 0.]), GNode::new(GOp::RepeatRadial, [0., 0.]), GNode::new(GOp::Output, [0., 0.]));
+        o.object = Some(id);
+        (r.geo_in[0], out.geo_in[0]) = (Some(o.id), Some(r.id));
+        let v = Graph { nodes: vec![o, r, out] }.eval(&|i| crate::scene::obj_items(&d, i));
+        assert_eq!(v.len(), 16);
+        let size = path_bbox(&v[0].path).size();
+        assert!((size.width - 20.).abs() < 1e-6 && (size.height - 80.).abs() < 1e-6, "{size:?}");
+        let s = v[1].look(&vec![]);
+        assert!(matches!(&s[..], [s] if s.paint() == &red && matches!(&s.look, Look::Stroke(k) if (k.width - 8.).abs() < 1e-9)));
     }
 }

@@ -1,18 +1,21 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(dead_code, deprecated, dropping_copy_types, clippy::all)]
 mod app; mod canvas; mod color; mod constraints; mod decorate; mod demo; mod dialogs; mod export; mod geom; mod gpu; mod i18n; mod icons; mod install; mod menu; mod model; mod morph; mod net;
-mod nodes; mod ops; mod page; mod panels; mod pdf; mod raster; mod scene; mod sheet; mod svg_fx;
+mod nodes; mod ops; mod page; mod panels; mod pdf; mod pdf_in; mod raster; mod scene; mod sheet; mod svg_fx;
 mod svg_in; mod svg_out; #[cfg(test)] mod svg_test; mod text; mod update; mod vcs; #[cfg(test)] mod wild_test; mod video; mod flush; mod rows;
 mod thumbs;
-mod clip; mod recent; mod knife; mod magnet; mod netops; mod netmorph; mod persp; mod blob; #[cfg(test)] mod blend_test;
+mod clip; mod recent; mod knife; mod build; mod magnet; mod netops; mod netmorph; mod persp; mod blob; #[cfg(test)] mod blend_test;
 mod tidy; mod standard; mod chart; mod pattern; mod pen; mod richtext;
 use crate::i18n::{tr, trf};
 
 fn export(out: &str, input: &str) -> Result<(), String> {
-    let s = svg_in::decode(&svg_in::unzip(std::fs::read(input).map_err(|e| format!("{input}: {e}"))?));
-    let doc = match svg_out::restore(&s) {
-        Ok(Some(p)) => p.doc,
-        _ => svg_in::import_from(&s, std::path::Path::new(input).parent())?.0,
+    let b = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    let doc = if pdf_in::is_pdf(&b) { pdf_in::import(b, 0..1)?.0 } else {
+        let s = svg_in::decode(&svg_in::unzip(b));
+        match svg_out::restore(&s) {
+            Ok(Some(p)) => p.doc,
+            _ => svg_in::import_from(&s, std::path::Path::new(input).parent())?.0,
+        }
     };
     let scene = scene::build(&doc, 4., color::Proof::Off);
     let ext = out.rsplit('.').next().unwrap_or("").to_lowercase();

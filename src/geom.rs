@@ -1009,6 +1009,22 @@ pub fn apply_effect_in(b: &BezPath, e: &Effect, r: Rect) -> BezPath {
             }
             o
         }
+        Effect::RepeatGrid { cols, rows, gx, gy, sx, sy, brick } => {
+            let mut o = BezPath::new();
+            let (cols, rows) = ((*cols).clamp(1, 200), (*rows).clamp(1, 200));
+            let step = Vec2::new(r.width() + gx, r.height() + gy);
+            for i in 0..(cols * rows).min(4000) {
+                let (c, l) = ((i % cols) as f64, (i / cols) as f64);
+                let half = match brick {
+                    Brick::No => Vec2::ZERO,
+                    Brick::Rows => Vec2::new(l % 2. * step.x / 2., 0.),
+                    Brick::Cols => Vec2::new(0., c % 2. * step.y / 2.),
+                };
+                let v = Vec2::new(c * step.x + l * sx, l * step.y + c * sy) + half;
+                o.extend((Affine::translate(v) * b.clone()).elements().iter().copied());
+            }
+            o
+        }
         Effect::RepeatRadial { n, radius } => {
             let mut o = BezPath::new();
             for i in 0..(*n).min(2000) {
@@ -1262,7 +1278,7 @@ pub fn build_network(shapes: &[(BezPath, Option<Paint>)]) -> Network {
 }
 /// Qui le due curve non si incrociano: corrono una sull'altra, da tutte e due le parti. Dividerle a ogni sfioramento
 /// riempirebbe il bordo di nodi; bastano i punti in cui una delle due comincia o finisce.
-fn along(a: &CubicBez, s: f64, b: &CubicBez, t: f64, eps: f64) -> bool {
+pub fn along(a: &CubicBez, s: f64, b: &CubicBez, t: f64, eps: f64) -> bool {
     let p = a.eval(s);
     let (u, v) = (a.deriv().eval(s).to_vec2(), b.deriv().eval(t).to_vec2());
     let same = if u.dot(v) < 0. { -1. } else { 1. };
@@ -1284,7 +1300,7 @@ fn along(a: &CubicBez, s: f64, b: &CubicBez, t: f64, eps: f64) -> bool {
     over && long
 }
 /// Dove una curva passa due volte per lo stesso punto, facendo un cappio.
-fn own_cross(c: &CubicBez) -> Option<(f64, f64)> {
+pub fn own_cross(c: &CubicBez) -> Option<(f64, f64)> {
     let (p0, p1, p2, p3) = (c.p0.to_vec2(), c.p1.to_vec2(), c.p2.to_vec2(), c.p3.to_vec2());
     let (a, b, c) = (p3 - p0 + (p1 - p2) * 3., (p0 - p1 * 2. + p2) * 3., (p1 - p0) * 3.);
     // B(t) = B(u) si riduce a due equazioni nella somma e nel prodotto dei due parametri
@@ -1654,5 +1670,26 @@ mod tests {
         make_g2(&mut s);
         let (a, b) = (curvature(&seg(&s, 0), 1.).abs(), curvature(&seg(&s, 1), 0.).abs());
         assert!((a - b).abs() < 0.05 * a.max(b).max(1e-3), "{a} {b}");
+    }
+    #[test]
+    fn grid_effect() {
+        let e = Effect::RepeatGrid { cols: 4, rows: 3, gx: 10., gy: 5., sx: 0., sy: 0., brick: Brick::No };
+        let b = apply_effect(&Rect::new(20., 30., 50., 40.).to_path(0.1), &e);
+        assert_eq!(bez_to_subs(&b).len(), 12);
+        assert_eq!(b.bounding_box(), Rect::new(20., 30., 170., 70.));
+        // una colonna sola
+        let b = apply_effect(&Rect::new(0., 0., 10., 10.).to_path(0.1), &Effect::RepeatGrid { cols: 1, rows: 5, gx: 99., gy: 0., sx: 0., sy: 0., brick: Brick::No });
+        assert_eq!(b.bounding_box(), Rect::new(0., 0., 10., 50.));
+        // una riga che sale in diagonale, e una griglia inclinata
+        let b = apply_effect(&Rect::new(0., 0., 10., 10.).to_path(0.1), &Effect::RepeatGrid { cols: 5, rows: 1, gx: 0., gy: 0., sx: 7., sy: -10., brick: Brick::No });
+        assert_eq!(b.bounding_box(), Rect::new(0., -40., 50., 10.));
+        let b = apply_effect(&Rect::new(0., 0., 10., 10.).to_path(0.1), &Effect::RepeatGrid { cols: 2, rows: 3, gx: 0., gy: 0., sx: 5., sy: 4., brick: Brick::No });
+        assert_eq!(b.bounding_box(), Rect::new(0., 0., 30., 34.));
+        // a mattoni: la terza riga torna sotto la prima
+        for (brick, want) in [(Brick::Rows, [(0., 0.), (12., 0.), (6., 12.), (18., 12.), (0., 24.), (12., 24.)]), (Brick::Cols, [(0., 0.), (12., 6.), (0., 12.), (12., 18.), (0., 24.), (12., 30.)])] {
+            let b = apply_effect(&Rect::new(0., 0., 10., 10.).to_path(0.1), &Effect::RepeatGrid { cols: 2, rows: 3, gx: 2., gy: 2., sx: 0., sy: 0., brick });
+            let at: Vec<(f64, f64)> = bez_to_subs(&b).iter().map(|s| { let r = s.bez().bounding_box(); (r.x0, r.y0) }).collect();
+            assert_eq!(at, want);
+        }
     }
 }

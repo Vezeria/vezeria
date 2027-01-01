@@ -124,6 +124,7 @@ pub struct Canvas {
     /// righe della parete a cui è agganciata la figura in prospettiva
     walls: crate::persp::Hits,
     knife: Blade,
+    build: Builder,
     /// punti (e se sono centri) e tracciati a cui la calamita può attaccarsi, in coordinate documento
     targets: (Vec<(Point, &'static str)>, Vec<(Rect, BezPath)>),
     /// per cosa sono stati raccolti i bersagli: scheda, revisione, vista, calamita, esclusi
@@ -131,6 +132,7 @@ pub struct Canvas {
     /// dove atterrerà il prossimo clic, e i nodi con cui è allineato
     aim: Option<Point>,
     hit_from: Vec<Point>,
+    pen_hit: Option<Point>,
     /// Alt toccato: il prossimo punto prosegue dritto
     straight: bool,
     tap: Tap,
@@ -186,7 +188,7 @@ pub struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Canvas {
-            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, half: 0.5, area: egui::Rect::NOTHING, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, tidy: crate::tidy::TidyState::new(), ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), walls: [None; 2], knife: Default::default(), targets: Default::default(), seen_for: None, aim: None, hit_from: vec![], straight: false, tap: Tap::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
+            center: Point::ZERO, vis: Rect::ZERO, edit_text: None, preview: None, menu: None, half: 0.5, area: egui::Rect::NOTHING, deco: Default::default(), drag: None, base: None, pen: vec![], cont: None, pen_past: vec![], pen_next: vec![], pen_rev: 0, pen_id: 0, pen_replay: false, light: None, tidy: crate::tidy::TidyState::new(), ghosts: Default::default(), gap: 6., pts: vec![], snaps: Default::default(), walls: [None; 2], knife: Default::default(), build: Builder { zones: crate::i18n::setting("builder").as_deref() == Some("zones"), ..Default::default() }, targets: Default::default(), seen_for: None, aim: None, hit_from: vec![], pen_hit: None, straight: false, tap: Tap::default(), hitp: None, lasso: false, text_dir: Dir::Horizontal,
             hit: (None, None), blend: None, measure: None, star_n: 5, poly: false, brush: Some(BrushKind::Taper), size: 12., radius: 0.,
             gmode: GMode::Kind(GradKind::Linear), diff: (Color::rgb8(255, 170, 90), Color::rgb8(50, 70, 170)), deep: false, board: 0, page_crop: false, dropper: false, loupe: None, color_tol: 2., color_strokes: false, picked: None, pen_in: vec![], pen_now: Default::default(), pen_seen: false, pen_force: true, pen_tilt: true, pen_min: 0.03, flip: None, lock: None, pen_at: None, slot_for: None, slot_auto: false, tall: 0., last_sp: Pos2::ZERO,
         }
@@ -268,10 +270,10 @@ impl Canvas {
     pub fn idle(&self) -> bool {
         self.drag.is_none() && self.pen.is_empty()
     }
-    fn clear_hits(&mut self) { (self.hit, self.hitp) = ((None, None), None); self.hit_from.clear() }
+    fn clear_hits(&mut self) { (self.hit, self.hitp) = ((None, None), None); self.pen_hit = None; self.hit_from.clear() }
     pub fn reset(&mut self) {
         (self.aim, self.seen_for) = (None, None);
-        self.hit_from.clear();
+        self.pen_hit = None; self.hit_from.clear();
         self.menu = None;
         self.page_crop = false;
         self.dropper = false;
@@ -298,6 +300,15 @@ impl Tap {
             _ => false,
         }
     }
+}
+/// Costruttore di forme: che cosa c'è sotto il puntatore e che cosa si è già attraversato.
+#[derive(Default)]
+struct Builder {
+    /// unisce le zone invece di togliere le linee
+    zones: bool,
+    plan: Option<crate::build::Plan>,
+    over: Option<usize>,
+    hit: Vec<usize>,
 }
 /// Coltello: da dove parte il taglio e dove può finire.
 #[derive(Default)]
@@ -598,17 +609,22 @@ impl App {
             let guides = |vert: bool| d.guides.iter().filter(|g| m.guides && g.0 == vert).map(|g| g.1).collect::<Vec<_>>();
             let (last, rest) = own.split_last().map_or((None, own), |(l, r)| (Some(l.p), r));
             let path = SubPath { nodes: own.to_vec(), closed: false };
+            let pen_grid = (self.tool == Tool::Pen && d.persp.on).then_some(&d.persp);
             let f = magnet::Field {
-                zoom: v.z, points: &self.cv.targets.0, paths: if m.edges && edges { &self.cv.targets.1 } else { &[] }, bounds: (&self.cv.snaps.0, &self.cv.snaps.1), guides: (guides(true), guides(false)),
+                pen_grid,
+                zoom: v.z, points: &self.cv.targets.0, paths: if m.edges && edges { &self.cv.targets.1 } else { &[] }, bounds: if pen_grid.is_some() { (&[], &[]) } else { (&self.cv.snaps.0, &self.cv.snaps.1) }, guides: (guides(true), guides(false)),
                 own: if m.points || m.bounds { rest.iter().map(|n| n.p).collect() } else { vec![] }, last, align: m.bounds,
                 own_path: if m.edges && edges && own.len() > 1 { path.bez() } else { BezPath::new() },
-                grid: grid_step(d.grid, v.z).filter(|_| m.grid && self.grid), crossings: self.tool == Tool::Pen,
+                grid: grid_step(d.grid, v.z).filter(|_| m.grid && self.grid && pen_grid.is_none()), crossings: self.tool == Tool::Pen,
                 persp: persp_step(d, v.z).filter(|_| m.grid && d.persp.on).map(|s| (&d.persp, s)),
                 own_points: m.points,
             };
             match ray { Some(r) => Some(f.along(r.0, r.1, p)), None => f.snap(p) }
         };
         let Some(a) = aim else { return p };
+        if self.tool == Tool::Pen && self.t().doc.persp.on && !a.from.is_empty() {
+            self.cv.pen_hit = Some(a.p);
+        }
         (self.cv.hit, self.cv.hitp, self.cv.hit_from) = (a.lines, a.what.map(|k| (a.p, k)), a.from);
         if let Some(r) = ray { self.cv.lock = Some((r.0, a.p)) }
         a.p
@@ -1038,6 +1054,14 @@ impl App {
                 if ui.checkbox(&mut on, tr("ui.show_grid")).changed() { self.tab().doc.persp.on = on }
             }
             Tool::Text => { crate::panels::dir_buttons(ui, &mut self.cv.text_dir); }
+            Tool::Build => {
+                for (val, k, hint) in [(false, "ui.build_lines", "ui.build_lines_hint"), (true, "ui.build_zones", "ui.build_zones_hint")] {
+                    if ui.selectable_label(self.cv.build.zones == val, tr(k)).on_hover_text(tr(hint)).clicked() && self.cv.build.zones != val {
+                        self.cv.build = Builder { zones: val, ..Default::default() };
+                        crate::i18n::set_setting("builder", if val { "zones" } else { "lines" });
+                    }
+                }
+            }
             Tool::Decorate => self.deco_options(ui),
             Tool::Tidy => self.tidy_options(ui),
             Tool::SameColor => {
@@ -1202,7 +1226,9 @@ impl App {
         }
         // la lente si ricalcola solo quando serve
         let over = ui.input(|i| i.pointer.hover_pos()).filter(|p| r.contains(*p));
-        if let (true, Some(m)) = (self.cv.dropper || self.tool == Tool::SameColor, over) {
+        let taking = self.cv.dropper || self.tool == Tool::SameColor || self.tool == Tool::Picker && over.is_some_and(|m| ui.input(|i| i.modifiers.alt) || self.picks_pixel(v.d(m), 5. / v.z, &v));
+        if !taking { self.cv.loupe = None }
+        if let (true, Some(m)) = (taking, over) {
             let (q, rev, z) = (v.d(m), self.t().rev, v.z);
             if self.cv.loupe.as_ref().is_none_or(|l| l.0 != q || l.1 != rev || l.2 != z) { self.cv.loupe = Some((q, rev, z, self.pixels_at(q, z, 11))) }
         }
@@ -1255,6 +1281,7 @@ impl App {
         }
         if self.tool == Tool::Tidy { let id = ops::hit(&self.t().doc, q, 5. / v.z, true); self.tidy_over(id) }
         if self.tool == Tool::Knife { self.knife_over(v, q, m) }
+        if self.tool == Tool::Build { self.build_over(v, q) } else { self.cv.build.plan = None }
         self.pen_samples(&pen, press, v, ctx.pixels_per_point() as f64);
         let typing = ctx.wants_keyboard_input();
         if !typing {
@@ -1325,6 +1352,33 @@ impl App {
         let c = &mut self.cv;
         c.pen_in.resize(c.pts.len(), c.pen_in.last().copied().unwrap_or(t));
         if c.pts.last().is_none_or(|p| (*p - q).hypot() > step) { c.pts.push(q); c.pen_in.push(t) }
+    }
+    fn build_over(&mut self, v: &View, q: Point) {
+        if self.cv.drag.is_some() { return }
+        let key = (self.cur, self.t().rev, self.t().sel.clone(), self.cv.build.zones);
+        if self.cv.build.plan.as_ref().is_none_or(|p| p.key != key) { self.cv.build.plan = Some(crate::build::Plan::new(&self.t().doc, key)) }
+        let b = &mut self.cv.build;
+        b.hit.clear();
+        let p = b.plan.as_ref().unwrap();
+        b.over = if b.zones { p.zone_at(q) } else { p.piece_at(q, 7. / v.z) };
+    }
+    /// Passando sopra si raccolgono i pezzi; il disegno cambia quando si lascia, in un passo solo della cronologia.
+    fn build_sweep(&mut self, a: Point, b: Point) {
+        let k = &mut self.cv.build;
+        let Some(p) = &k.plan else { return };
+        let v = if k.zones { (0..=12).filter_map(|i| p.zone_at(a.lerp(b, i as f64 / 12.))).collect() } else { p.crossed(a, b) };
+        for i in v { if !k.hit.contains(&i) { k.hit.push(i) } }
+    }
+    fn build_done(&mut self, erase: bool) {
+        let hit = std::mem::take(&mut self.cv.build.hit);
+        let zones = self.cv.build.zones;
+        let Some(p) = self.cv.build.plan.take().filter(|_| !hit.is_empty()) else { return };
+        let mut d = self.t().doc.clone();
+        let r = if zones { p.merge(&mut d, &hit, erase) } else { Some(p.drop_pieces(&mut d, &hit.into_iter().collect())) };
+        let Some(r) = r else { return };
+        self.change(tr(match (zones, erase) { (false, _) => "ui.build_lines", (_, false) => "ui.build_zones", _ => "ui.build_erase" }), |x| *x = d);
+        if !self.t().sel.is_empty() { self.tab().sel = r }
+        self.pn.item = None;
     }
     fn knife_over(&mut self, v: &View, q: Point, m: egui::Modifiers) {
         let key = (self.cur, self.t().rev);
@@ -1548,11 +1602,14 @@ impl App {
                 self.cv.pen.push(PNode::corner(q));
                 self.cv.drag = Some((Drag::PenH, String::new()));
             }
-            Tool::Pencil | Tool::Brush | Tool::Eraser | Tool::Build => {
-                // di una rete bastano le sue regioni
-                if self.tool == Tool::Build && self.t().sel.len() < 2 && !self.t().sel.iter().any(|i| crate::netops::is_net(&self.t().doc, *i)) {
-                    return self.say(tr("ui.select_two_or_more_overlapping_shapes"));
-                }
+            Tool::Build => {
+                if self.cv.build.plan.as_ref().is_some_and(|p| p.too_many) { return self.say(tr("ui.build_too_many")) }
+                let b = &mut self.cv.build;
+                b.hit = b.over.into_iter().collect();
+                self.cv.pts = vec![q];
+                self.begin(Drag::Free, "");
+            }
+            Tool::Pencil | Tool::Brush | Tool::Eraser => {
                 self.cv.pts = vec![q];
                 self.cv.pen_in = vec![self.cv.pen_now];
                 self.begin(Drag::Free, "");
@@ -1612,7 +1669,7 @@ impl App {
                     if h.is_some() { self.begin(Drag::Move(q), tr("ui.move")) }
                 }
             }
-            Tool::Picker => self.pick(q, tol, m.alt),
+            Tool::Picker => self.pick(q, tol, m.alt, v),
             Tool::Board => {
                 let b = self.t().doc.boards.clone();
                 if self.cv.page_crop {
@@ -1852,11 +1909,23 @@ impl App {
         t.nsel.clear();
         self.pn.item = None;
     }
-    fn pick(&mut self, q: Point, tol: f64, pixel: bool) {
-        if pixel {
-            let s = &self.t().scene;
-            let c = crate::raster::render(&s.cmds, Rect::from_center_size(q, (1., 1.)), 1., Some(Color::white()), &s.proof).and_then(|p| p.pixel(0, 0)).map(|p| Color::rgb8(p.red(), p.green(), p.blue()));
-            if let Some(c) = c { self.set_color(c) }
+    /// Un'immagine non ha un aspetto da copiare: lì conta il colore del punto. Vale anche se è bloccata.
+    fn picks_pixel(&self, q: Point, tol: f64, v: &View) -> bool {
+        match ops::hit(&self.t().doc, q, tol, true).and_then(|i| self.t().doc.node(i)) {
+            Some(n) => matches!(n.kind, Kind::Image(_)),
+            None => {
+                let s = &self.t().scene;
+                crate::raster::render(&s.cmds, Rect::from_center_size(q, (1. / v.z, 1. / v.z)), v.z, None, &s.proof).is_some_and(|p| p.pixel(0, 0).is_some_and(|p| p.alpha() > 0))
+            }
+        }
+    }
+    fn pick(&mut self, q: Point, tol: f64, pixel: bool, v: &View) {
+        if pixel || self.picks_pixel(q, tol, v) {
+            if let Some(c) = self.color_at(q, v) {
+                let hex = crate::color::hex(&c);
+                self.set_color(c);
+                self.say(trf("ui.color_taken", &[hex]));
+            }
             return;
         }
         let Some(id) = ops::hit(&self.t().doc, q, tol, true) else { return };
@@ -1904,10 +1973,15 @@ impl App {
             });
         })
     }
+    /// Sono scelte solo immagini: non prendono un colore, che quindi vale per ciò che si disegnerà.
+    pub fn only_images(&self) -> bool {
+        let t = self.t();
+        !t.sel.is_empty() && t.sel.iter().all(|i| t.doc.node(*i).is_some_and(|n| matches!(n.kind, Kind::Image(_)) && n.style.is_empty()))
+    }
     fn set_color_here(&mut self, c: Color) {
         // tutto il testo: anche le parole che avevano un colore loro
         let whole = self.part().is_none();
-        let (stop, has) = (self.pn.stop, !self.t().sel.is_empty());
+        let (stop, has) = (self.pn.stop, !self.t().sel.is_empty() && !self.only_images());
         if has {
             let s: Vec<(Id, usize)> = self.t().sel.iter().filter_map(|i| Some((*i, self.item_of(self.seen(*i)?)?))).collect();
             if !s.is_empty() {
@@ -2087,7 +2161,11 @@ impl App {
                 if m.shift && self.tool != Tool::Star { let d = q - a; let s = d.x.abs().max(d.y.abs()); q = a + Vec2::new(s * d.x.signum(), s * d.y.signum()) }
                 self.cv.pts = vec![if m.alt && self.tool != Tool::Star { a - (q - a) } else { a }, q];
             }
-            Drag::Free => self.free_point(q, self.cv.pen_now, 1.5 / v.z),
+            Drag::Free => {
+                let was = self.cv.pts.last().copied();
+                self.free_point(q, self.cv.pen_now, 1.5 / v.z);
+                if let (Tool::Build, Some(a), Some(b)) = (self.tool, was, self.cv.pts.last().copied()) { if a != b { self.build_sweep(a, b) } }
+            }
             Drag::Seg(a) => {
                 let ray = step(m).map(|s| (a, lock_angle(a, q, s) - a)).filter(|r| r.1.hypot() > 1e-9);
                 let q = self.aim_at(q, v, off, &[PNode::corner(a)], true, ray);
@@ -2348,18 +2426,7 @@ impl App {
                 return;
             }
             Drag::Free => {
-                if self.tool == Tool::Build {
-                    let s = self.t().sel.clone();
-                    let mut d = self.t().doc.clone();
-                    // si campiona fitto: un movimento veloce non deve saltare regioni
-                    let mut p = vec![pts[0]];
-                    pts.windows(2).for_each(|w| (1..=8).for_each(|k| p.push(w[0].lerp(w[1], k as f64 / 8.))));
-                    if let Some(r) = ops::shape_build(&mut d, &s, &p, m.alt) {
-                        self.change(tr("ui.shape_builder"), |x| *x = d);
-                        self.tab().sel = r;
-                    }
-                    return;
-                }
+                if self.tool == Tool::Build { return self.build_done(m.alt) }
                 let b = if pts.len() == 1 { let mut b = BezPath::new(); b.move_to(pts[0]); b.line_to(pts[0] + Vec2::new(0.01, 0.)); b } else { geom::fit_curve(&pts, 2.5 / v.z, false) };
                 match self.tool {
                     Tool::Eraser => {
@@ -2823,6 +2890,18 @@ impl App {
             // guide e griglia si vedono già: un'etichetta che segue il puntatore darebbe fastidio
             if !matches!(k, magnet::GRID | magnet::GUIDE) { label(p, s + vec2(12., -24.), tr(k).to_string()) }
         }
+        if let Some(hit) = self.cv.pen_hit {
+            if self.cv.hit_from.len() == 2 {
+                p.circle(v.s(hit), 6., Color32::WHITE, Line::new(2_f32, SNAP));
+            }
+            for q in &self.cv.hit_from {
+                let (a, b) = (v.s(*q), v.s(hit));
+                if a.distance(b) > 0.5 {
+                    let ext = (b - a).normalized() * r.size().length();
+                    p.line_segment([a - ext, b + ext], Line::new(1_f32, SNAP));
+                }
+            }
+        }
         for q in &self.cv.hit_from { p.circle(v.s(*q), 5., Color32::WHITE, Line::new(2_f32, SNAP)); }
         for (a, b) in self.cv.walls.iter().flatten().filter(|_| self.cv.drag.is_some()) { p.line_segment([v.s(*a), v.s(*b)], Line::new(1.5_f32, SNAP)); }
         for (x, vert) in [(self.cv.hit.0, true), (self.cv.hit.1, false)] {
@@ -2831,7 +2910,7 @@ impl App {
                 p.line_segment(if vert { [pos2(s.x, r.min.y), pos2(s.x, r.max.y)] } else { [pos2(r.min.x, s.y), pos2(r.max.x, s.y)] }, Line::new(1_f32, SNAP));
             }
         }
-        if let (true, Some(m)) = (self.cv.dropper || self.tool == Tool::SameColor, mouse) { self.draw_loupe(p, v, m) }
+        if let (true, Some(m)) = (self.cv.loupe.is_some(), mouse) { self.draw_loupe(p, v, m) }
         // la Penna segnala le estremità da cui si può proseguire
         if self.tool == Tool::Pen && self.cv.drag.is_none() {
             if let Some((_, _, q)) = mouse.and_then(|m| { let e = self.end_at(v, m)?; self.open_ends().into_iter().find(|o| (o.0, o.1) == e) }) {
@@ -2840,6 +2919,28 @@ impl App {
             } else if let Some(q) = self.cv.aim.filter(|a| self.cv.pen.len() > 1 && *a == self.cv.pen[0].p) {
                 p.circle_stroke(v.s(q), 8., Line::new(2_f32, SNAP));
                 label(p, v.s(q) + vec2(12., -24.), tr("ui.pen_close").to_string());
+            }
+        }
+        if self.tool == Tool::Build {
+            let (b, red) = (&self.cv.build, Color32::from_rgb(230, 38, 38));
+            let drag = matches!(self.cv.drag, Some((Drag::Free, _)));
+            if let Some(k) = b.plan.as_ref().filter(|_| drag || mouse.is_some()) {
+                let show: Vec<usize> = if drag { b.hit.clone() } else { b.over.into_iter().collect() };
+                let erase = p.ctx().input(|i| i.modifiers.alt);
+                for i in show {
+                    if !b.zones {
+                        line(p, v, &k.pieces[i].path, Line::new(5_f32, Color32::from_white_alpha(210)));
+                        line(p, v, &k.pieces[i].path, Line::new(3_f32, red));
+                        continue;
+                    }
+                    let c = if erase { red } else { ACC };
+                    let m = crate::scene::tessellate(k.zone_path(i), true, 0.4 / v.z);
+                    let mut e = egui::Mesh::default();
+                    m.v.iter().for_each(|q| e.colored_vertex(v.s(Point::new(q[0] as f64, q[1] as f64)), c.gamma_multiply(0.45)));
+                    e.indices = m.i.clone();
+                    p.add(egui::Shape::mesh(e));
+                    line(p, v, k.zone_path(i), Line::new(2_f32, c));
+                }
             }
         }
         if self.tool == Tool::Knife {
@@ -2907,7 +3008,7 @@ impl App {
             }
             (Some((Drag::Seg(_) | Drag::Free, _)), _) if q.len() > 1 => {
                 let w = if matches!(self.tool, Tool::Eraser | Tool::Brush | Tool::Pencil) { (self.cv.size * v.z) as f32 } else { 1.5 };
-                let c = match self.tool { Tool::Eraser => Color32::from_white_alpha(140), Tool::Build => SNAP, Tool::Brush | Tool::Pencil => self.stroke.as_ref().map(|s| egc(&s.paint.main_color())).unwrap_or(Color32::BLACK), _ => ACC };
+                let c = match self.tool { Tool::Eraser => Color32::from_white_alpha(140), Tool::Build => Color32::from_gray(if self.cv.build.zones { 200 } else { 160 }), Tool::Brush | Tool::Pencil => self.stroke.as_ref().map(|s| egc(&s.paint.main_color())).unwrap_or(Color32::BLACK), _ => ACC };
                 let pen = &self.cv.pen_in;
                 if self.tool == Tool::Brush && self.cv.pen_force && pen.len() >= q.len() && pen.iter().any(|p| p.force < 0.999) {
                     // anteprima già larga quanto si preme

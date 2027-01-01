@@ -106,7 +106,7 @@ impl App {
         let name = trf("ui.pattern_n", &[(self.t().doc.patterns.len() + 1).to_string()]);
         let Some(p) = from_objects(&self.t().doc, &s, &name) else { return self.say(tr("ui.pattern_select_first")) };
         self.raw_change(tr("ui.pattern_new"), |d| d.patterns.push(p));
-        self.pn.tab1 = 1;
+        self.pn.tab1 = 2;
         self.say(tr("ui.pattern_created"));
     }
     /// Applica un motivo alla voce attiva (riempimento o contorno) degli oggetti scelti, o a ciò che si disegnerà.
@@ -142,8 +142,6 @@ impl App {
         o.dirty = true;
     }
     pub fn pattern_swatches(&mut self, ui: &mut Ui) {
-        ui.separator();
-        ui.strong(tr("ui.patterns"));
         let v = self.t().doc.patterns.clone();
         let cur = self.active_paint().and_then(|p| if let Paint::Pattern { id, .. } = p { Some(id) } else { None });
         let (mut set, mut del, mut edit, mut name) = (None, None, None, None);

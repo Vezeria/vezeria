@@ -548,11 +548,17 @@ pub enum Effect {
     Arc(f64),
     Wave { size: f64, period: f64 },
     Mirror { vertical: bool, gap: f64 },
+    /// non è più nel menu: lo fa la griglia. Resta per i documenti che lo usano
     RepeatLinear { n: u32, dx: f64, dy: f64 },
+    /// colonne e righe, con lo spazio fra una copia e l'altra; ogni colonna scende di `sy` più della precedente, ogni riga va a destra di `sx`
+    RepeatGrid { cols: u32, rows: u32, gx: f64, gy: f64, #[serde(default)] sx: f64, #[serde(default)] sy: f64, #[serde(default)] brick: Brick },
     RepeatRadial { n: u32, radius: f64 },
     /// quattro angoli in coordinate locali (NO, NE, SE, SO)
     Perspective([Point; 4]),
 }
+/// A mattoni: una riga sì e una no, o una colonna sì e una no, si sposta di mezzo passo. Mai tutte e due.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Brick { #[default] No, Rows, Cols }
 impl Effect {
     pub fn name(&self) -> &'static str {
         match self {
@@ -565,6 +571,7 @@ impl Effect {
             Effect::Wave { .. } => tr("effect.wave"),
             Effect::Mirror { .. } => tr("effect.mirror"),
             Effect::RepeatLinear { .. } => tr("effect.repeat_in_a_line"),
+            Effect::RepeatGrid { .. } => tr("effect.repeat_on_a_grid"),
             Effect::RepeatRadial { .. } => tr("effect.repeat_in_a_circle"),
             Effect::Perspective(_) => tr("effect.perspective"),
         }

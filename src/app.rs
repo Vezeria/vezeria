@@ -103,6 +103,7 @@ enum Req {
     Clear,
 }
 type Built = Arc<Mutex<Option<(u64, u64, Arc<Scene>, f32)>>>;
+struct PdfAsk { alone: bool, path: PathBuf, bytes: Vec<u8>, n: usize, from: usize, to: usize }
 pub struct Dialog {
     pub title: String,
     pub text: String,
@@ -153,6 +154,9 @@ pub struct App {
     keys: bool,
     saved_at: Instant,
     trace: Arc<Mutex<Option<Result<Node, String>>>>,
+    /// PDF con più pagine: quali aprire
+    pdf_ask: Option<PdfAsk>,
+    pdf_jobs: Vec<(PathBuf, std::sync::mpsc::Receiver<Result<(Doc, Vec<String>), String>>, bool)>,
     recover: Vec<PathBuf>,
     recent: Vec<PathBuf>,
     silent: crate::clip::Silent,
@@ -241,7 +245,7 @@ impl App {
             tabs: vec![], cur: 0, tool: Tool::Select, fill: Some(Paint::Solid(Color::rgb8(58, 134, 255))), stroke: None, slot: Slot::Fill,
             cv: Default::default(), pn: Default::default(), proof: Proof::Off, outline: false, grid: false, magnet: crate::canvas::Magnet::load(), cycle: false, rulers: true, comb: false,
             scale_strokes: true, status: Default::default(), updates: crate::update::Updates::start(&cc.egui_ctx), dialog, gpu: Arc::new(Mutex::new(gpu)), build_ms: 0., tx, built,
-            clip: None, new_doc: None, page_dlg: None, video: None, strips: vec![], ed: Default::default(), thumbs: Default::default(), chart_part: None, face: None, proxy: None, export_dlg: None, closing: None, quit: false, about: false, keys: false, saved_at: Instant::now(), trace: Default::default(), recover,
+            clip: None, new_doc: None, page_dlg: None, video: None, strips: vec![], ed: Default::default(), thumbs: Default::default(), chart_part: None, face: None, proxy: None, export_dlg: None, closing: None, quit: false, about: false, keys: false, saved_at: Instant::now(), trace: Default::default(), pdf_ask: None, pdf_jobs: vec![], recover,
         };
         if demo {
             a.open_tab(Tab::new(crate::demo::doc(), Repo::default(), None));
@@ -497,6 +501,11 @@ impl App {
                 Err(e) => self.error(tr("ui.import_image"), e),
             },
             "icc" | "icm" => self.set_icc(p, bytes),
+            _ if ext == "pdf" || ext == "ai" || crate::pdf_in::is_pdf(&bytes) => match crate::pdf_in::pages(&bytes) {
+                Err(e) => self.error(tr("ui.open"), e),
+                Ok(0 | 1) => self.open_pdf(self.tabs.is_empty(), p.into(), bytes, 0..1),
+                Ok(n) => self.pdf_ask = Some(PdfAsk { alone: self.tabs.is_empty(), path: p.into(), bytes, n, from: 1, to: n.min(20) }),
+            },
             _ => {
                 let bytes = svg_in::unzip(bytes);
                 let s = svg_in::decode(&bytes);
@@ -522,6 +531,52 @@ impl App {
                 }
             }
         }
+    }
+    /// Le pagine scelte si leggono in disparte: un file grande non blocca la finestra.
+    fn open_pdf(&mut self, alone: bool, p: PathBuf, b: Vec<u8>, which: std::ops::Range<usize>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(crate::pdf_in::import(b, which)); });
+        self.say(trf("ui.pdf_opening", &[p.file_name().unwrap_or_default().to_string_lossy().to_string()]));
+        self.pdf_jobs.push((p, rx, alone));
+    }
+    fn pdf_poll(&mut self, ctx: &egui::Context) {
+        let mut i = 0;
+        while i < self.pdf_jobs.len() {
+            let got = match self.pdf_jobs[i].1.try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; ctx.request_repaint_after(std::time::Duration::from_millis(30)); continue }
+                Err(_) => Err(tr("ui.pdf_unreadable").into()),
+            };
+            let (p, _, alone) = self.pdf_jobs.remove(i);
+            match got {
+                Ok((d, w)) => {
+                    // all'avvio, in attesa del file, si era aperto un foglio bianco
+                    if alone && self.tabs.len() == 1 && self.tabs[0].path.is_none() && self.tabs[0].undo.is_empty() && !self.tabs[0].dirty { self.tabs.clear(); self.cur = 0 }
+                    self.open_tab(Tab::new(d, Repo::default(), Some(p.clone())));
+                    self.recent = crate::recent::add(&p);
+                    self.say("");
+                    if !w.is_empty() { self.error(tr("ui.opened_with_warnings"), w.join("\n\n")) }
+                }
+                Err(e) => self.error(tr("ui.open"), e),
+            }
+        }
+        let Some(a) = &mut self.pdf_ask else { return };
+        let mut done = (false, false);
+        let shut = modal(ctx, "pdf", tr("ui.pdf_pages"), 330., |ui| {
+            ui.add(egui::Label::new(trf("ui.pdf_pages_text", &[a.path.file_name().unwrap_or_default().to_string_lossy().to_string(), a.n.to_string()])).wrap());
+            ui.horizontal(|ui| {
+                ui.label(tr("ui.pdf_from"));
+                dialogs::field(ui, 64., true, egui::DragValue::new(&mut a.from).range(1..=a.n));
+                ui.label(tr("ui.pdf_to"));
+                dialogs::field(ui, 64., true, egui::DragValue::new(&mut a.to).range(1..=a.n));
+            });
+            ui.add(egui::Label::new(egui::RichText::new(tr("ui.pdf_pages_note")).weak()).wrap());
+            done = dialogs::actions(ui, tr("ui.open"), a.from <= a.to);
+        });
+        if done.0 {
+            let a = self.pdf_ask.take().unwrap();
+            self.open_pdf(a.alone, a.path, a.bytes, a.from - 1..a.to);
+        } else if done.1 || shut { self.pdf_ask = None }
     }
     fn set_icc(&mut self, p: &Path, b: Vec<u8>) {
         let n = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -1047,14 +1102,17 @@ impl App {
         });
     }
     fn open_dialog(&mut self) {
-        if let Some(v) = rfd::FileDialog::new().add_filter(tr("ui.drawings_and_images"), &["svg", "svgz", "png", "jpg", "jpeg", "webp"]).pick_files() {
+        if let Some(v) = rfd::FileDialog::new().add_filter(tr("ui.drawings_and_images"), &["svg", "svgz", "pdf", "ai", "png", "jpg", "jpeg", "webp"]).pick_files() {
             v.iter().for_each(|p| self.open(p));
         }
     }
     fn place(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter(tr("ui.svg_and_images"), &[&["svg", "png", "jpg", "jpeg", "webp"][..], &crate::video::EXT].concat()).pick_file() else { return };
-        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
-            match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| svg_in::import_from(&svg_in::decode(&b), p.parent())) {
+        let Some(p) = rfd::FileDialog::new().add_filter(tr("ui.svg_and_images"), &[&["svg", "pdf", "ai", "png", "jpg", "jpeg", "webp"][..], &crate::video::EXT].concat()).pick_file() else { return };
+        let is = |k: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(k));
+        let pdf = is("pdf") || is("ai");
+        if is("svg") || pdf {
+            // di un PDF si inserisce la prima pagina
+            match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| if pdf { crate::pdf_in::import(b, 0..1) } else { svg_in::import_from(&svg_in::decode(&b), p.parent()) }) {
                 Ok((d, _)) => {
                     let n = Node::group(&p.file_stem().unwrap_or_default().to_string_lossy(), d.layers.iter().flat_map(|l| {
                         l.children().unwrap().iter().map(|c| { let mut c = (**c).clone(); c.xf = l.xf * c.xf; reid(&mut c); Arc::new(c) }).collect::<Vec<_>>()
@@ -1408,6 +1466,7 @@ impl eframe::App for App {
             self.closing = self.tabs.iter().position(|t| t.dirty);
         }
         self.paste_poll(ctx);
+        self.pdf_poll(ctx);
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
             if let Some(p) = f.path {
                 self.open(&p);

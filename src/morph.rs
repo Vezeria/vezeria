@@ -167,7 +167,7 @@ fn sharp(n: &Node) -> Option<(BezPath, Corners)> {
 /// Sagoma di un oggetto che può fare da estremo; di un grafo, tutto quello che produce.
 pub fn outline(doc: &Doc, n: &Node) -> Option<BezPath> {
     let Kind::Graph(g) = &n.kind else { return crate::scene::node_path(doc, n) };
-    let b: BezPath = g.eval(&|id| crate::scene::obj_path(doc, id)).iter().flat_map(|i| i.path.elements().iter().copied()).collect();
+    let b: BezPath = g.eval(&|id| crate::scene::obj_items(doc, id)).iter().flat_map(|i| i.path.elements().iter().copied()).collect();
     (!b.elements().is_empty()).then_some(b)
 }
 /// Tutto ciò che serve per ricavare ogni passaggio fra due oggetti. `xf` di `a` e `b` porta a coordinate comuni.

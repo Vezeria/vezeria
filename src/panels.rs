@@ -1,4 +1,6 @@
 //! Pannelli laterali e inferiori.
+#[path = "palette.rs"]
+mod palette;
 use crate::i18n::{tr, trf};
 use crate::app::*;
 use crate::color;
@@ -100,7 +102,7 @@ impl Panels {
         if ui.checkbox(&mut g, tr("ui.procedural_nodes")).changed() { self.bottom = g.then_some(Bottom::Graph) }
         if ui.checkbox(&mut s, tr("ui.spreadsheet")).changed() { self.bottom = s.then_some(Bottom::Sheet) }
         ui.separator();
-        for (n, a, b) in [(tr("ui.color"), 1, 0), (tr("ui.swatches"), 1, 1), (tr("ui.gradient"), 1, 2), (tr("ui.properties"), 2, 0), (tr("ui.appearance"), 2, 1), (tr("ui.effects"), 2, 2), (tr("ui.constraints"), 2, 3), (tr("ui.layers"), 3, 0), (tr("ui.history"), 3, 1), (tr("ui.versions"), 3, 2), (tr("ui.artboards"), 3, 3)] {
+        for (n, a, b) in [(tr("ui.color"), 1, 0), (tr("ui.swatches"), 1, 1), (tr("ui.patterns"), 1, 2), (tr("ui.gradient"), 1, 3), (tr("ui.properties"), 2, 0), (tr("ui.appearance"), 2, 1), (tr("ui.effects"), 2, 2), (tr("ui.constraints"), 2, 3), (tr("ui.layers"), 3, 0), (tr("ui.history"), 3, 1), (tr("ui.versions"), 3, 2), (tr("ui.artboards"), 3, 3)] {
             if ui.button(n).clicked() {
                 self.right = true;
                 match a { 1 => self.tab1 = b, 2 => self.tab2 = b, _ => self.tab3 = b }
@@ -113,7 +115,7 @@ pub fn effects_menu() -> Vec<Effect> {
     vec![
         Effect::Offset(6.), Effect::RoundCorners(12.), Effect::Roughen { size: 2., detail: 6., seed: 1 }, Effect::ZigZag { size: 4., period: 16., smooth: false },
         Effect::Twist(40.), Effect::Arc(90.), Effect::Wave { size: 8., period: 60. }, Effect::Mirror { vertical: false, gap: 0. },
-        Effect::RepeatLinear { n: 5, dx: 40., dy: 0. }, Effect::RepeatRadial { n: 8, radius: 80. }, Effect::Perspective([Point::ZERO; 4]),
+        Effect::RepeatGrid { cols: 4, rows: 3, gx: 10., gy: 10., sx: 0., sy: 0., brick: Brick::No }, Effect::RepeatRadial { n: 8, radius: 80. }, Effect::Perspective([Point::ZERO; 4]),
     ]
 }
 fn c32(c: &Color) -> Color32 {
@@ -133,7 +135,7 @@ pub fn swatch(ui: &mut Ui, c: &mut Color) -> bool {
 fn num(ui: &mut Ui, v: &mut f64, speed: f64) -> bool {
     ui.add(egui::DragValue::new(v).speed(speed).max_decimals(2)).changed()
 }
-/// Schede con icona. Se il pannello è stretto i nomi restano solo nel suggerimento.
+/// Schede con icona. Se il pannello è stretto si legge solo il nome di quella aperta; gli altri sono nel suggerimento.
 fn icon_tabs(ui: &mut Ui, cur: &mut u8, names: &[(&str, &str)]) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.), Sense::hover());
     ui.painter().rect_filled(r, 0., Color32::from_gray(44));
@@ -142,15 +144,16 @@ fn icon_tabs(ui: &mut Ui, cur: &mut u8, names: &[(&str, &str)]) {
     let mut x = r.min.x;
     for (i, ((icon, name), g)) in names.iter().zip(text).enumerate() {
         let on = *cur == i as u8;
-        let w = if wide { g.size().x + 31. } else { 40. };
+        let named = wide || on;
+        let w = if named { g.size().x + 31. } else { 40. };
         let b = egui::Rect::from_min_size(pos2(x, r.min.y), vec2(w, 25.));
         let resp = ui.interact(b, ui.id().with(("tab", *name)), Sense::click());
         if on { ui.painter().rect_filled(b, 0., Color32::from_gray(56)); }
         let c = Color32::from_gray(if on || resp.hovered() { 240 } else { 165 });
-        let at = if wide { b.min.x + 14. } else { b.center().x };
+        let at = if named { b.min.x + 14. } else { b.center().x };
         icons::draw(ui.painter(), egui::Rect::from_center_size(pos2(at, b.center().y), vec2(15., 15.)), icon, c);
-        if wide { ui.painter().galley(pos2(b.min.x + 25., b.center().y - g.size().y / 2.), g, c); }
-        if (if wide { resp } else { resp.on_hover_text(*name) }).clicked() { *cur = i as u8 }
+        if named { ui.painter().galley(pos2(b.min.x + 25., b.center().y - g.size().y / 2.), g, c); }
+        if (if named { resp } else { resp.on_hover_text(*name) }).clicked() { *cur = i as u8 }
         x += w + 1.;
     }
     ui.add_space(3.);
@@ -196,11 +199,13 @@ impl App {
             ui.spacing_mut().item_spacing.y = 4.;
             let h = ui.available_height();
             let pad = egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 4));
-            egui::TopBottomPanel::top("p1").exact_height(238.).frame(f).show_inside(ui, |ui| {
-                tabs(ui, &mut self.pn.tab1, &[tr("ui.color"), tr("ui.swatches"), tr("ui.gradient")]);
+            egui::TopBottomPanel::top("p1").resizable(true).default_height(236.).height_range(215. ..=(h - 270.).clamp(240., 510.)).frame(f).show_inside(ui, |ui| {
+                tabs(ui, &mut self.pn.tab1, &[tr("ui.color"), tr("ui.swatches"), tr("ui.patterns"), tr("ui.gradient")]);
+                let picker_height = (ui.available_height() - 106.).clamp(80., 320.);
                 pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s1").auto_shrink(false).show(ui, |ui| self.on_part(|a| match a.pn.tab1 {
-                    0 => a.color_panel(ui),
+                    0 => a.color_panel(ui, picker_height),
                     1 => a.swatches(ui),
+                    2 => a.pattern_swatches(ui),
                     _ => a.gradient_panel(ui),
                 })));
             });
@@ -213,7 +218,7 @@ impl App {
                 }
             });
             egui::CentralPanel::default().frame(f).show_inside(ui, |ui| {
-                tabs(ui, &mut self.pn.tab2, &[tr("ui.properties"), tr("ui.appearance"), tr("ui.effects"), tr("ui.constraints")]);
+                icon_tabs(ui, &mut self.pn.tab2, &[(icons::SLIDERS, tr("ui.properties")), (icons::LOOK, tr("ui.appearance")), (icons::SPARKLE, tr("ui.effects")), (icons::LINK, tr("ui.constraints"))]);
                 pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s2").auto_shrink(false).show(ui, |ui| match self.pn.tab2 {
                     0 => self.on_part(|a| a.props(ui)),
                     1 => self.on_part(|a| a.appearance(ui)),
@@ -241,7 +246,7 @@ impl App {
     }
     fn cur_color(&mut self) -> Color {
         let stop = self.pn.stop;
-        let p = match self.first() {
+        let p = match self.first().filter(|_| !self.only_images()) {
             Some(n) => self.item_of(n).map(|i| n.style[i].paint().clone()),
             None => if self.slot == Slot::Fill { self.fill.clone() } else { self.stroke.as_ref().map(|s| s.paint.clone()) },
         };
@@ -251,12 +256,16 @@ impl App {
         let i = stop.min(v.len().saturating_sub(1));
         let c = v.get_mut(i).map(|c| (**c).clone()).unwrap_or_else(|| shown);
         // senza selezione si mostra il colore come nascerà in questo documento
-        if self.t().sel.is_empty() { color::native(c) } else { c }
+        if self.t().sel.is_empty() || self.only_images() { color::native(c) } else { c }
     }
     // ---------- Colore ----------
-    fn color_panel(&mut self, ui: &mut Ui) {
+    fn color_panel(&mut self, ui: &mut Ui, height: f32) {
         let mut c = self.cur_color();
         let old = c.clone();
+        let state = egui::Id::new("color_picker_session");
+        let target = egui::Id::new((self.t().uid, &self.t().sel, self.slot == Slot::Fill, self.pn.item, self.pn.stop));
+        let mut picker: Picker = ui.data(|d| d.get_temp(state)).unwrap_or_default();
+        picker.sync(target, &c);
         ui.horizontal(|ui| {
             for (m, n) in [(Mode::Hsv, "HSB"), (Mode::Rgb, "RGB"), (Mode::Cmyk, "CMYK"), (Mode::Spot, tr("ui.spot_color"))] { ui.selectable_value(&mut self.pn.mode, m, n); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -277,42 +286,7 @@ impl App {
         let a = c.a;
         match self.pn.mode {
             Mode::Hsv => {
-                let r = color::to_rgba(&c);
-                let id = ui.id().with("hsv");
-                // tonalità ricordata: sui grigi andrebbe persa
-                let (mut h, seen): (egui::ecolor::Hsva, Option<Color>) = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-                let g = h.to_srgb();
-                // se il colore è quello appena scelto qui, la conversione in CMYK non deve spostare il cursore
-                if seen.as_ref() != Some(&c) && (0..3).any(|i| g[i].abs_diff(color::b8(r[i])) > 2) {
-                    let n = egui::ecolor::Hsva::from_srgb([color::b8(r[0]), color::b8(r[1]), color::b8(r[2])]);
-                    h = if n.s < 0.01 { egui::ecolor::Hsva { h: h.h, ..n } } else { n };
-                }
-                let w = ui.available_width();
-                let (b, resp) = ui.allocate_exact_size(vec2(w, 108.), Sense::click_and_drag());
-                let (hb, hr) = ui.allocate_exact_size(vec2(w, 14.), Sense::click_and_drag());
-                let mut ch = false;
-                if let Some(p) = resp.interact_pointer_pos() { h.s = ((p.x - b.min.x) / b.width()).clamp(0., 1.); h.v = 1. - ((p.y - b.min.y) / b.height()).clamp(0., 1.); ch = true }
-                if let Some(p) = hr.interact_pointer_pos() { h.h = ((p.x - hb.min.x) / hb.width()).clamp(0., 0.9999); ch = true }
-                let mut m = egui::Mesh::default();
-                let n = 20;
-                for y in 0..=n { for x in 0..=n {
-                    let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
-                    m.colored_vertex(b.min + vec2(u * b.width(), v * b.height()), egui::ecolor::Hsva::new(h.h, u, 1. - v, 1.).into());
-                    if x < n && y < n { let i = y * (n + 1) + x; m.add_triangle(i, i + 1, i + n + 1); m.add_triangle(i + 1, i + n + 1, i + n + 2) }
-                } }
-                ui.painter().add(m);
-                let mut m = egui::Mesh::default();
-                for x in 0..=36u32 {
-                    let u = x as f32 / 36.;
-                    for v in [0., 1.] { m.colored_vertex(hb.min + vec2(u * hb.width(), v * hb.height()), egui::ecolor::Hsva::new(u, 1., 1., 1.).into()) }
-                    if x < 36 { let i = x * 2; m.add_triangle(i, i + 1, i + 2); m.add_triangle(i + 1, i + 2, i + 3) }
-                }
-                ui.painter().add(m);
-                ui.painter().circle_stroke(b.min + vec2(h.s * b.width(), (1. - h.v) * b.height()), 5., Line::new(1.8_f32, if h.v > 0.6 { Color32::BLACK } else { Color32::WHITE }));
-                let hx = hb.min.x + h.h * hb.width();
-                ui.painter().rect_stroke(egui::Rect::from_center_size(pos2(hx, hb.center().y), vec2(5., 16.)), 1., Line::new(1.5_f32, Color32::WHITE), StrokeKind::Middle);
-                if ch { let g = h.to_srgb(); c = color::native(Color { a, ..Color::rgb8(g[0], g[1], g[2]) }) }
-                ui.data_mut(|d| d.insert_temp(id, (h, Some(c.clone()))));
+                hsb_area(ui, &mut picker, &mut c, height, true);
             }
             Mode::Rgb => {
                 let r = color::to_rgba(&c);
@@ -343,7 +317,9 @@ impl App {
                 if ch && is || (!is && ui.button(tr("ui.apply_as_spot_color")).clicked()) { c = Color { space: Space::Spot(nm, alt, t), a } }
             }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.spacing_mut().interact_size.x = 30.;
             ui.label(tr("ui.opacity"));
             let mut o = c.a * 100.;
             if ui.add(egui::DragValue::new(&mut o).range(0. ..=100.).suffix("%").max_decimals(0)).changed() { c.a = o / 100. }
@@ -352,8 +328,33 @@ impl App {
             let r = ui.add(egui::TextEdit::singleline(&mut h).desired_width(62.));
             if r.changed() { if let Some(n) = color::parse_css(&h) { c = color::native(Color { a: c.a, ..n }) } }
             if r.has_focus() { ui.data_mut(|d| d.insert_temp(id, h)) } else { ui.data_mut(|d| d.remove::<String>(id)) }
-            if ui.button(tr("ui.none")).clicked() { self.clear_slot() }
+            // resta acceso un attimo: copiato
+            if icons::button(ui, icons::COPY, 18., picker.copied > ui.input(|i| i.time), tr("ui.picker_copy")).clicked() {
+                ui.ctx().copy_text(color::hex(&c));
+                picker.copied = ui.input(|i| i.time) + 1.;
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            // gli ultimi colori, pochi e piccoli: gli altri sono nel selettore grande
+            if picker.strip(ui, &mut c, 4, 15.) { self.clear_slot() }
         });
+        if picker.large {
+            let mut open = true;
+            egui::Window::new(tr("ui.picker_title")).id(state.with("large")).open(&mut open)
+                .default_width(430.).default_height(430.).min_width(260.).min_height(245.)
+                .show(ui.ctx(), |ui| {
+                    let height = (ui.available_height() - 122.).max(106.);
+                    hsb_area(ui, &mut picker, &mut c, height, false);
+                    if !picker.recent.is_empty() { ui.strong(tr("ui.picker_recent")); }
+                    if picker.strip(ui, &mut c, 16, 21.) { self.clear_slot() }
+                    if ui.button(format!("{}   {}", color::hex(&c), tr("ui.picker_copy"))).clicked() {
+                        ui.ctx().copy_text(color::hex(&c));
+                    }
+                });
+            picker.large = open;
+        }
+        let busy = ui.input(|i| i.pointer.any_down()) || ui.ctx().wants_keyboard_input();
+        picker.update(&old, &c, busy);
+        ui.data_mut(|d| d.insert_temp(state, picker));
         if c != old { self.set_color(c) }
     }
     fn clear_slot(&mut self) {
@@ -366,6 +367,10 @@ impl App {
         self.pn.item = None;
     }
     fn swatches(&mut self, ui: &mut Ui) {
+        egui::CollapsingHeader::new(tr("ui.pal_document")).default_open(true).show(ui, |ui| self.document_swatches(ui));
+        palette::panel(self, ui);
+    }
+    fn document_swatches(&mut self, ui: &mut Ui) {
         let v = self.t().doc.swatches.clone();
         let (mut set, mut del) = (None, None);
         ui.horizontal_wrapped(|ui| {
@@ -389,7 +394,6 @@ impl App {
         ui.add_space(4.);
         if ui.button(tr("ui.add_the_current_color")).clicked() { let c = self.cur_color(); self.change(tr("ui.add_swatch"), |d| d.swatches.push(c)) }
         ui.weak(tr("ui.right_click_a_swatch_to_delete_it"));
-        self.pattern_swatches(ui);
     }
     fn gradient_panel(&mut self, ui: &mut Ui) {
         let Some((id, k, p)) = self.first().and_then(|n| { let i = self.item_of(n)?; Some((n.id, i, n.style[i].paint().clone())) }) else {
@@ -422,7 +426,7 @@ impl App {
                 self.cv.gmode = GMode::Diff;
             }
             if ui.selectable_label(matches!(p, Paint::Pattern { .. }), tr("ui.pattern")).clicked() && !matches!(p, Paint::Pattern { .. }) {
-                match self.t().doc.patterns.first() { Some(q) => np = Paint::Pattern { id: q.id, xf: Affine::IDENTITY, fixed: false }, None => self.pn.tab1 = 1 }
+                match self.t().doc.patterns.first() { Some(q) => np = Paint::Pattern { id: q.id, xf: Affine::IDENTITY, fixed: false }, None => self.pn.tab1 = 2 }
             }
         });
         if matches!(np, Paint::Pattern { .. }) { self.pattern_controls(ui, &mut np, bb, world) }
@@ -857,6 +861,17 @@ impl App {
                     Effect::Wave { size, period } => { num(ui, size, 0.1); ui.label(tr("ui.step")); ui.add(egui::DragValue::new(period).range(0.5..=5000.)); }
                     Effect::Mirror { vertical, gap } => { ui.checkbox(vertical, tr("ui.vertical")); ui.label(tr("ui.distance")); num(ui, gap, 0.2); }
                     Effect::RepeatLinear { n, dx, dy } => { ui.label(tr("ui.copies")); ui.add(egui::DragValue::new(n).range(1..=2000)); ui.label("X"); num(ui, dx, 0.3); ui.label("Y"); num(ui, dy, 0.3); }
+                    Effect::RepeatGrid { cols, rows, gx, gy, sx, sy, brick } => drop(ui.vertical(|ui| {
+                        egui::Grid::new("griglia").num_columns(6).show(ui, |ui| {
+                            ui.label(tr("node.columns")); ui.add(egui::DragValue::new(cols).range(1..=200).speed(0.1)); ui.label(tr("ui.gap_x")); num(ui, gx, 0.3); ui.label(tr("ui.step_y")).on_hover_text(tr("ui.step_y_hint")); num(ui, sy, 0.3); ui.end_row();
+                            ui.label(tr("node.rows")); ui.add(egui::DragValue::new(rows).range(1..=200).speed(0.1)); ui.label(tr("ui.gap_y")); num(ui, gy, 0.3); ui.label(tr("ui.step_x")).on_hover_text(tr("ui.step_x_hint")); num(ui, sx, 0.3); ui.end_row();
+                        });
+                        // una esclude l'altra
+                        for (v, s) in [(Brick::Rows, "ui.brick_rows"), (Brick::Cols, "ui.brick_cols")] {
+                            let mut on = *brick == v;
+                            if ui.checkbox(&mut on, tr(s)).on_hover_text(tr("ui.brick_hint")).changed() { *brick = if on { v } else { Brick::No } }
+                        }
+                    })),
                     Effect::RepeatRadial { n, radius } => { ui.label(tr("ui.copies")); ui.add(egui::DragValue::new(n).range(1..=2000)); ui.label(tr("ui.radius")); num(ui, radius, 0.3); }
                     Effect::Perspective(q) => { ui.vertical(|ui| for (p, n) in q.iter_mut().zip([tr("ui.top_left"), tr("ui.top_right"), tr("ui.bottom_right"), tr("ui.bottom_left")]) { ui.horizontal(|ui| { ui.label(n); num(ui, &mut p.x, 0.3); num(ui, &mut p.y, 0.3) }); }); }
                 });
@@ -1474,14 +1489,14 @@ impl App {
             }
         }
         // primi passi: aggiungere un nodo, poi collegarlo
-        let tip = if g.nodes.iter().all(|n| n.op == GOp::Output) { Some("ui.graph_tip_add") } else if g.nodes.iter().any(|n| n.op == GOp::Output && n.geo_in[0].is_none()) { Some("ui.graph_tip_link") } else { None };
+        let tip = if g.nodes.iter().all(|n| n.op == GOp::Output) { Some("ui.graph_tip_add") } else if g.nodes.iter().any(|n| n.op == GOp::Output && n.geo_in[0].is_none()) { Some("ui.graph_tip_link") } else if g.nodes.iter().any(|n| n.op == GOp::Object && n.object.is_none_or(|i| self.t().doc.node(i).is_none())) { Some("ui.graph_tip_object") } else { None };
         if let Some(t) = tip { p.text(pos2(r.center().x, r.max.y - 18.), Align2::CENTER_CENTER, tr(t), FontId::proportional(13.), Color32::from_gray(190)); }
         let ptr = ui.input(|i| i.pointer.latest_pos());
         let mut del = false;
         let picked = self.graph_picked(&g).len();
         let mut link: Option<(Id, usize)> = None;
         let mut unlink = None;
-        let doc_ids: Vec<(Id, String)> = self.t().sel.first().map(|_| self.t().doc.walk().iter().filter(|n| n.0.base_path().is_some() || matches!(n.0.kind, Kind::Text(_))).map(|n| (n.0.id, n.0.name.clone())).collect()).unwrap_or_default();
+        let doc_ids: Vec<(Id, String)> = self.t().sel.first().map(|_| self.t().doc.walk().iter().filter(|n| crate::scene::repeatable(&n.0)).map(|n| (n.0.id, n.0.name.clone())).collect()).unwrap_or_default();
         let mark = self.pn.gmark.as_ref().zip(ptr).map(|((a, _), m)| egui::Rect::from_two_pos(o + *a * z, m));
         if let (Some(q), Some((_, base))) = (mark, &self.pn.gmark) {
             let mut s = base.clone();
@@ -1542,7 +1557,11 @@ impl App {
                 if r.contains_rect(vr) {
                     let cur = n.object.and_then(|i| doc_ids.iter().find(|d| d.0 == i)).map(|d| d.1.clone()).unwrap_or(tr("ui.choose_object").into());
                     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(vr));
-                    egui::ComboBox::from_id_salt(("ogg", n.id)).width((W - 24.) * z).selected_text(cur).show_ui(&mut c, |ui| doc_ids.iter().filter(|d| d.0 != id).for_each(|d| drop(ui.selectable_value(&mut n.object, Some(d.0), &d.1))));
+                    egui::ComboBox::from_id_salt(("ogg", n.id)).width((W - 24.) * z).selected_text(cur).show_ui(&mut c, |ui| {
+                        // senza spazi: un clic fra due voci chiudeva l'elenco senza scegliere
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        doc_ids.iter().filter(|d| d.0 != id).for_each(|d| drop(ui.selectable_value(&mut n.object, Some(d.0), &d.1)))
+                    });
                 }
             }
             // sull'uscita non c'è niente da fare: nessun menu
@@ -1592,5 +1611,173 @@ impl App {
 pub fn dir_buttons(ui: &mut Ui, d: &mut Dir) {
     for (v, s, h) in [(Dir::Horizontal, "ui.text_horizontal", "ui.text_horizontal_hint"), (Dir::Rl, "ui.text_vertical", "ui.text_vertical_hint"), (Dir::Lr, "ui.text_vertical_lr", "ui.text_vertical_lr_hint")] {
         ui.selectable_value(d, v, tr(s)).on_hover_text(tr(h));
+    }
+}
+
+// Stato dell'editor: la cronologia è condivisa fra i documenti della sessione.
+#[derive(Clone, Default)]
+struct Picker {
+    target: Option<egui::Id>,
+    seen: Option<Color>,
+    recent: Vec<Color>,
+    editing: bool,
+    large: bool,
+    copied: f64,
+    hsv: egui::ecolor::Hsva,
+    source: Option<Color>,
+}
+impl Picker {
+    fn remember(&mut self, c: Color) {
+        self.recent.retain(|v| *v != c);
+        self.recent.insert(0, c);
+        self.recent.truncate(16);
+    }
+    fn sync(&mut self, target: egui::Id, c: &Color) {
+        if self.target != Some(target) || self.seen.as_ref() != Some(c) {
+            if self.editing {
+                if let Some(last) = self.seen.take() { self.remember(last) }
+            }
+            self.editing = false;
+            self.target = Some(target);
+            self.seen = Some(c.clone());
+        }
+    }
+    fn update(&mut self, old: &Color, c: &Color, busy: bool) {
+        if old != c {
+            if !self.editing {
+                self.remember(old.clone());
+            }
+            self.editing = true;
+            self.seen = Some(c.clone());
+        }
+        if self.editing && !busy {
+            self.remember(c.clone());
+            self.editing = false;
+        }
+    }
+    /// Il primo pulsante resta fisso e non occupa un posto nella cronologia.
+    fn strip(&self, ui: &mut Ui, c: &mut Color, limit: usize, most: f32) -> bool {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            // Un solo formato per Nessuno e i colori visibili, anche a cronologia parziale.
+            let gaps = limit as f32 * ui.spacing().item_spacing.x;
+            let side = ((ui.available_width() - gaps) / (limit + 1) as f32).floor().clamp(1., most);
+            let size = vec2(side, side);
+            let (r, none) = ui.allocate_exact_size(size, Sense::click());
+            ui.painter().rect_filled(r, 2., Color32::WHITE);
+            let d = r.shrink(1.5);
+            ui.painter().line_segment([d.left_bottom(), d.right_top()], Line::new(2_f32, Color32::from_rgb(235, 35, 55)));
+            if none.hovered() {
+                ui.painter().rect_stroke(r, 2., ui.visuals().selection.stroke, StrokeKind::Inside);
+            }
+            for v in self.recent.iter().take(limit) {
+                let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                ui.painter().rect_filled(r, 2., c32(v));
+                if resp.hovered() { ui.painter().rect_stroke(r, 2., Line::new(1_f32, Color32::WHITE), StrokeKind::Inside); }
+                if resp.on_hover_text(format!("{} · {}", tr("ui.picker_recent"), color::hex(v))).clicked() { *c = v.clone() }
+            }
+            none.on_hover_text(tr("ui.none")).clicked()
+        }).inner
+    }
+}
+
+// HSB convenzionale sui canali sRGB, come nei campi RGB e HEX.
+fn hsb_pixel(h: f32, s: f32, v: f32) -> Color32 {
+    let [r,g,b] = egui::ecolor::rgb_from_hsv((h,s,v)).map(color::b8);
+    Color32::from_rgb(r,g,b)
+}
+fn hsb_area(ui: &mut Ui, picker: &mut Picker, c: &mut Color, height: f32, inline: bool) {
+    let h = &mut picker.hsv;
+    if picker.source.as_ref() != Some(c) {
+        let [r,g,b,_] = color::to_rgba(c);
+        let (hue,s,v) = egui::ecolor::hsv_from_rgb([r,g,b]);
+        if s > 0.00001 { h.h = hue }
+        h.s = s;
+        h.v = v;
+        picker.source = Some(c.clone());
+    }
+    let w = ui.available_width();
+    let (b, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click_and_drag());
+    let (hb, hr) = ui.allocate_exact_size(vec2(w, 14.), Sense::click_and_drag());
+    let mut ch = false;
+    if let Some(p) = resp.interact_pointer_pos() { h.s = ((p.x - b.min.x) / b.width()).clamp(0., 1.); h.v = 1. - ((p.y - b.min.y) / b.height()).clamp(0., 1.); ch = true }
+    if let Some(p) = hr.interact_pointer_pos() { h.h = ((p.x - hb.min.x) / hb.width()).clamp(0., 0.9999); ch = true }
+    let mut m = egui::Mesh::default();
+    let n = 20;
+    for y in 0..=n { for x in 0..=n {
+        let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+        m.colored_vertex(b.min + vec2(u * b.width(), v * b.height()), hsb_pixel(h.h, u, 1. - v));
+        if x < n && y < n { let i = y * (n + 1) + x; m.add_triangle(i, i + 1, i + n + 1); m.add_triangle(i + 1, i + n + 1, i + n + 2) }
+    } }
+    ui.painter().add(m);
+    let mut m = egui::Mesh::default();
+    for x in 0..=36u32 {
+        let u = x as f32 / 36.;
+        for v in [0., 1.] { m.colored_vertex(hb.min + vec2(u * hb.width(), v * hb.height()), hsb_pixel(u, 1., 1.)) }
+        if x < 36 { let i = x * 2; m.add_triangle(i, i + 1, i + 2); m.add_triangle(i + 1, i + 2, i + 3) }
+    }
+    ui.painter().add(m);
+    ui.painter().circle_stroke(b.min + vec2(h.s * b.width(), (1. - h.v) * b.height()), 6.5, Line::new(1.5_f32, Color32::from_black_alpha(180)));
+    ui.painter().circle_stroke(b.min + vec2(h.s * b.width(), (1. - h.v) * b.height()), 5., Line::new(1.8_f32, if h.v > 0.6 { Color32::BLACK } else { Color32::WHITE }));
+    let hx = hb.min.x + h.h * hb.width();
+    ui.painter().rect_stroke(egui::Rect::from_center_size(pos2(hx, hb.center().y), vec2(5., 16.)), 1., Line::new(1.5_f32, Color32::WHITE), StrokeKind::Middle);
+    if inline && resp.double_clicked() { picker.large = true }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.spacing_mut().interact_size.x = 36.;
+        for (label, val, scale, unit) in [("H", &mut h.h, 360., "°"), ("S", &mut h.s, 100., "%"), ("B", &mut h.v, 100., "%")] {
+            ui.label(label);
+            let mut x = (*val * scale).round();
+            if ui.add(egui::DragValue::new(&mut x).range(0. ..=scale).suffix(unit).max_decimals(0)).changed() {
+                *val = x / scale;
+                ch = true;
+            }
+        }
+        if inline && ui.small_button(format!("↗ {}", tr("ui.expand"))).on_hover_text(tr("ui.picker_expand")).clicked() { picker.large = true }
+    });
+    if ch {
+        let [r,g,b,_] = hsb_pixel(h.h, h.s, h.v).to_array();
+        *c = color::native(Color { a: c.a, ..Color::rgb8(r,g,b) });
+        picker.source = Some(c.clone());
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+    #[test]
+    fn hsb_uses_srgb_channels() {
+        assert_eq!(hsb_pixel(0., 0., 0.5), Color32::from_rgb(128,128,128));
+        assert_eq!(hsb_pixel(0.5, 1., 1.), Color32::from_rgb(0,255,255));
+        assert_eq!(hsb_pixel(1., 1., 1.), Color32::RED);
+        for rgb in [[56,134,255], [175,45,103], [50,50,50], [0,0,0]] {
+            let (h,s,v) = egui::ecolor::hsv_from_rgb(rgb.map(|x| x as f32 / 255.));
+            assert_eq!(hsb_pixel(h,s,v).to_array()[..3], rgb);
+        }
+    }
+    #[test]
+    fn one_drag_keeps_the_start_and_end_only() {
+        let mut p = Picker::default();
+        let a = Color::black();
+        let b = Color::rgb8(12,98,162);
+        let c = Color::white();
+        p.sync(egui::Id::new(1), &a);
+        p.update(&a,&b,true);
+        p.sync(egui::Id::new(1), &b);
+        p.update(&b,&c,true);
+        p.update(&c,&c,false);
+        assert_eq!(p.recent, [c.clone(),a.clone()]);
+        p.sync(egui::Id::new(2), &c);
+        assert_eq!(p.recent.len(), 2);
+    }
+    #[test]
+    fn recent_colors_are_unique_and_bounded() {
+        let mut p = Picker::default();
+        for r in 0..22 { p.remember(Color::rgb8(r,0,0)) }
+        p.remember(Color::rgb8(9,0,0));
+        assert_eq!(p.recent.len(),16);
+        assert_eq!(p.recent[0], Color::rgb8(9,0,0));
+        assert_eq!(p.recent[15], Color::rgb8(6,0,0));
+        assert_eq!(p.recent.iter().filter(|v| **v == p.recent[0]).count(),1);
     }
 }

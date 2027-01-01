@@ -3,6 +3,7 @@
 use crate::color::{b8, proofed, Proof};
 use crate::geom::{self, Op};
 use crate::model::*;
+use crate::nodes::Item;
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use lyon_tessellation as lyon;
 use rayon::prelude::*;
@@ -194,7 +195,7 @@ pub fn local_bounds(doc: &Doc, n: &Node) -> Rect {
             Kind::Group { children, .. } => children.iter().map(|c| ch(c)).fold(None, u),
             Kind::Blend { a, b, .. } => u(ch(a), ch(b)),
             Kind::Clone(id) => doc.node(*id).and_then(ch),
-            Kind::Graph(g) => g.eval(&|id| obj_path(doc, id)).iter().map(|i| Some(path_bbox(&i.path))).fold(None, u),
+            Kind::Graph(g) => g.eval(&|id| obj_items(doc, id)).iter().map(|i| Some(path_bbox(&i.path))).fold(None, u),
             Kind::Text(t) if t.box_w.is_some() && t.on_path.is_none() && n.effects.is_empty() => {
                 let r = path_bbox(&node_path(doc, n)?);
                 let w = t.box_w.unwrap();
@@ -214,14 +215,47 @@ pub fn local_bounds(doc: &Doc, n: &Node) -> Rect {
     }
     rec(doc, n, 0).unwrap_or(Rect::ZERO)
 }
-pub fn obj_path(doc: &Doc, id: Id) -> Option<BezPath> {
-    let n = doc.node(id)?;
-    if matches!(n.kind, Kind::Graph(_) | Kind::Chart(_)) {
-        return None;
+/// Un grafo può ripetere questo oggetto? Immagini, grafici e ritagli no.
+pub fn repeatable(n: &Node) -> bool {
+    match &n.kind {
+        Kind::Group { children, clip, layer, .. } => !clip && !layer && children.iter().any(|c| repeatable(c)),
+        Kind::Net(_) | Kind::Text(_) => true,
+        _ => n.base_path().is_some(),
     }
-    let b = node_path(doc, n)?;
-    let c = path_bbox(&b).center().to_vec2();
-    Some(Affine::translate(-c) * b)
+}
+/// Pezzi di un oggetto del documento, come si vede, centrati sull'origine: li usano i grafi procedurali.
+pub fn obj_items(doc: &Doc, id: Id) -> Option<Vec<Item>> {
+    fn rec(doc: &Doc, n: &Node, w: Affine, alpha: f32, out: &mut Vec<Item>) {
+        if !repeatable(n) { return }
+        let a = alpha * n.opacity;
+        let mut put = |b: BezPath, s: &Style| {
+            let mut s = crate::ops::moved_style(s, w);
+            s.iter_mut().for_each(|s| s.opacity *= a);
+            if !b.elements().is_empty() { out.push(Item { path: w * b, color: None, style: Some(s) }) }
+        };
+        match &n.kind {
+            Kind::Group { children, .. } => for c in children.iter().filter(|c| c.visible) { rec(doc, c, w * c.xf, a, out) },
+            Kind::Net(net) => {
+                for f in &net.faces { if let Some(p) = &f.paint { put(net.face_path(f), &vec![AppItem::fill(p.clone())]) } }
+                let lines: Style = n.style.iter().filter(|s| matches!(s.look, Look::Stroke(_))).cloned().collect();
+                if !lines.is_empty() { put(net.edges_path(), &lines) }
+            }
+            _ => match text_pieces(doc, n) {
+                Some(v) => for (b, s) in v { put(b, s.as_ref().unwrap_or(&n.style)) },
+                None => if let Some(b) = node_path(doc, n) { put(b, &n.style) },
+            },
+        }
+    }
+    let n = doc.node(id)?;
+    let mut v = vec![];
+    rec(doc, n, doc.world(id), 1., &mut v);
+    let c = v.iter().map(|i| path_bbox(&i.path)).reduce(|a, b| a.union(b))?.center().to_vec2();
+    let a = Affine::translate(-c);
+    for i in &mut v {
+        i.path = a * std::mem::take(&mut i.path);
+        i.style = i.style.take().map(|s| crate::ops::moved_style(&s, a));
+    }
+    Some(v)
 }
 
 /// Texture di un riempimento non esprimibile come semplice gradiente. `res`: pixel per unità richiesti da schermo, immagine o stampa.
@@ -633,15 +667,8 @@ fn leaf(cx: &Ctx, n: &Node, tol: f64, world: Affine) -> Vec<Cmd> {
             }
         }
         Kind::Graph(g) => {
-            for it in g.eval(&|id| obj_path(doc, id)) {
-                match it.color {
-                    Some(c) => {
-                        let mut st = n.style.clone();
-                        st.iter_mut().filter(|s| matches!(s.look, Look::Fill { .. })).for_each(|s| *s.paint_mut() = Paint::Solid(c.clone()));
-                        e.styled(&it.path, &st);
-                    }
-                    None => e.styled(&it.path, &n.style),
-                }
+            for it in g.eval(&|id| obj_items(doc, id)) {
+                e.styled(&it.path, &it.look(&n.style));
             }
         }
         Kind::Blend { a, b, steps, ease } => {

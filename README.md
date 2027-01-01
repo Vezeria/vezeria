@@ -35,7 +35,7 @@ There is much more under [Features](#features): native CMYK and spot colors, dif
 
 ## Download
 
-Get the latest version from the [Releases page](https://github.com/vezeria/vezeria/releases) or from [www.vezeria.com](https://www.vezeria.com). It is about 8 MB on Windows and macOS, 10 MB on Linux. The files are not signed yet, so
+Get the latest version from the [Releases page](https://github.com/vezeria/vezeria/releases) or from [www.vezeria.com](https://www.vezeria.com). It is about 12 to 14 MB, depending on the system. The files are not signed yet, so
 Windows and macOS warn that the developer is unknown.
 
 - **Windows:** extract the zip, open `vezeria.exe`, choose *More info*, then *Run anyway*.
@@ -49,7 +49,7 @@ To turn it off, clear *Help > Check at startup*. Without a connection the progra
 
 ## Build it yourself
 
-1. Install Rust from https://rustup.rs. Version 1.89 or later is required; if you already have Rust, run `rustup update`.
+1. Install Rust from https://rustup.rs. Version 1.92 or later is required; if you already have Rust, run `rustup update`.
    - Windows: also accept the "C++ Build Tools" offered by the installer.
    - macOS: `xcode-select --install`
    - Linux (Debian/Ubuntu): `sudo apt install build-essential`
@@ -84,14 +84,16 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Node editing:** select nodes with a rectangle or a lasso, even across several paths. Smooth, corner and G2 continuity, with a curvature comb.
 - **Continue and join:** start the pen on an end point to continue a path; finish on another path to join them.
 - **Locked angles:** hold `Shift` while drawing to move in steps of 15°. The angle is shown. With the Pen, `Alt` goes straight on along the tangent of the last point: hold it, or tap it once and click (on Linux, when `Alt`+click moves the window).
-- **Boolean operations:** union, difference, intersection, exclusion, divide, trim, plus a shape builder, a vector eraser, and a knife that cuts from edge to edge, with a red line that shows the cut before you click. Right-click a shape to unite it with everything on top of it, or to punch it with all of it, in one click.
+- **Boolean operations:** union, difference, intersection, exclusion, divide, trim, plus a vector eraser, and a knife that cuts from edge to edge, with a red line that shows the cut before you click. Right-click a shape to unite it with everything on top of it, or to punch it with all of it, in one click.
 - **Corner radius:** on any path, star, pie slice or text, for all corners or only convex or concave ones. Set it to 0 to get the original back.
 - **Path commands:** simplify, smooth, reverse, combine, break apart, convert to path, expand appearance.
+- **Shape builder:** draw with overlapping circles and lines, then drag across the pieces you do not need: each one disappears from crossing to crossing, and the curves that stay are not redrawn. It can also merge closed regions into one shape.
 - **Shared-edge networks:** neighboring regions share one edge, so moving it leaves no gaps. Connect two nodes to split a region, or disconnect them to merge it back, merge nodes into one, delete a node to reconnect its neighbors, and give each region its own color. Union, difference, intersection, exclusion, divide, trim, the shape builder, the knife and the eraser work on networks too: the result is still a network, with its colors and shared edges.
 
 ### Color and appearance
 
 - **Color models:** HSB, RGB, native CMYK and spot colors, in RGB or CMYK documents.
+- **Harmonies and palettes:** complementary, analogous, triadic and other schemes on a color wheel, and a palette generator that keeps the colors you lock. Save them as swatches.
 - **Gradients:** linear, radial (with a movable light point), conic, freeform points and diffusion curves.
 - **Patterns:** vector patterns for fills, strokes, words and chart parts. Edit one and every use updates.
 - **Strokes:** multiple fills and strokes per object; inside, centered or outside alignment; variable width; dashes; six arrowheads.
@@ -109,7 +111,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 
 ### Effects
 
-- **Live effects:** offset, round corners, roughen, zigzag, twist, arc, wave, mirror, repeat in a line or circle, perspective. Values stay editable.
+- **Live effects:** offset, round corners, roughen, zigzag, twist, arc, wave, mirror, repeat on a grid (rows, columns, diagonals, bricks) or in a circle, perspective. Values stay editable.
 - **Depth:** 3D extrusion, a 2.5D fold with a visible back side, and a perspective grid with two walls and a floor, seen from outside (a building) or from inside (a room). Double-click a shape to put it in perspective: it slides along its wall, snaps to the grid and to the other shapes there, and follows the grid when you move it. X, Y and Z in Properties.
 - **Live blend (morph):** intermediate steps between two shapes, including their nodes and any kind of gradient. Shared-edge networks keep their regions, holes close, open or merge, and a shape that becomes several splits like a drop. Right-click two shapes to get a single one in between, with a slider for which it resembles more.
 - **Local weave:** choose which object passes on top at each crossing.
@@ -133,6 +135,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 - **Procedural graph:** nodes that generate shapes, repeat, scatter, combine, deform and color them.
 - **Geometric constraints:** fixed, coincident, horizontal, vertical, distance, midpoint, parallel, perpendicular, equal length, angle, tangent, radius.
 - **History:** every change since you opened the document, in a list; point at one to see which shape it changed, click it to go back to that moment, or forward again. A pen drawing is one entry that opens to show its points.
+- **Opens PDF and .ai files** as editable objects: paths, gradients, patterns, clips, images, CMYK and spot colors. See [Files and compatibility](#files-and-compatibility).
 - **Versions:** record versions, create branches, compare and merge them. They are stored inside the SVG.
 
 ### Images and video
@@ -186,6 +189,7 @@ Hold `Ctrl` while drawing or dragging to suspend snapping.
 ```
 vezeria drawing.svg
 vezeria --export output.pdf drawing.svg      (.pdf .ai .png .svg)
+vezeria --export output.svg document.pdf     (also .ai; the first page)
 vezeria --icc profile.icc --export output.pdf drawing.svg
 vezeria --lang it
 ```
@@ -205,6 +209,10 @@ with less than 1% of pixels differing. On resvg's own test suite, which is much 
 Version 0.1.3 was also compared with Chrome on 4,079 other files (clip art, emoji, logos, icons, charts and diagrams): no crashes,
 3,898 matched with less than 1% of pixels differing, and two files with invalid or inconsistent XML were rejected.
 
+PDF and .ai files were tested on the first page of the 1,136 files that Mozilla uses to test [pdf.js](https://github.com/mozilla/pdf.js), many of them
+damaged or unusual on purpose, and on 19 .ai files from public projects. Of the 1,094 pages that could be compared with [Poppler](https://poppler.freedesktop.org),
+927 had less than 0.5% of pixels clearly different. The files are read with [hayro](https://github.com/LaurenzV/hayro).
+
 ## Known limits
 
 - **Filters:** lighting, turbulence, displacement and morphology are ignored, with a warning.
@@ -212,7 +220,8 @@ Version 0.1.3 was also compared with Chrome on 4,079 other files (clip art, emoj
 - **Gradients:** focal radius (`fr`) and linearRGB interpolation are not supported, nor are gradient meshes.
 - **Embedded HTML:** text written in `foreignObject` is skipped, unless the file also has a plain text version.
 - **Vertical text:** no tate-chu-yoko (horizontal digits inside a column) and no furigana.
-- **.ai files** are PDFs. They should open in Illustrator, but this has not been tested. Effects and complex layers arrive expanded. There is no EPS.
+- **Exported .ai files** are PDFs. They should open in Illustrator, but this has not been tested. Effects and complex layers arrive expanded. There is no EPS.
+- **PDF and .ai files opened in Vezeria** are read, never written: saving creates an SVG. Text stays text only when its font is installed, one line at a time; otherwise it becomes outlines. Meshes and the harder soft masks become images, and a message says how many. Hidden layers, comments without their own drawing, knockout groups and password-protected files are not supported. An .ai file must have been saved with *Create PDF Compatible File*, which is Illustrator's default.
 - **CMYK:** without an ICC profile, the conversion from RGB is approximate.
 - **Bucket:** outside shared-edge networks it creates a new shape, so the color does not follow if you later move the lines around it.
 - **Missing:** extensions, symbols, connectors, and versions for iPad and Android.
@@ -255,7 +264,8 @@ Comments in the source code are in Italian.
 |---|---|
 | `model`, `geom`, `ops` | document, geometry, operations |
 | `scene`, `gpu`, `raster` | evaluation, OpenGL drawing, CPU drawing |
-| `svg_in`, `svg_fx`, `svg_out`, `pdf`, `export` | file formats |
+| `build` | shape builder: pieces between crossings and closed regions |
+| `svg_in`, `svg_fx`, `svg_out`, `pdf_in`, `pdf`, `export` | file formats |
 | `text`, `richtext` | text layout and editing |
 | `constraints`, `nodes`, `sheet`, `chart`, `vcs` | constraints, procedural graph, spreadsheet, charts, versions |
 | `app`, `canvas`, `panels`, `menu`, `dialogs`, `i18n` | interface |
