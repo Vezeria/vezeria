@@ -485,15 +485,23 @@ impl<'a> Sink<'a> {
         let text = l.s.trim_end().to_string();
         if text.contains("Adobe") && text.contains("Illustrator") || text.contains("without PDF Content") { self.hollow = self.hollow.saturating_add(1) }
         if l.path.elements().is_empty() || !finite(&l.path) { return }
-        let name = l.font.clone().or_else(|| self.known.get(&l.key).cloned()).or_else(|| (!l.fake && self.old.len() == 1).then(|| self.old[0].clone()));
-        let live = if !l.upright { None } else if let Some(n) = &name { self.written(&l, &text, n, 0.06).map(|n| n.0) } else if l.fake {
-            self.absent.iter().filter_map(|o| self.written(&l, &text, o, 0.15)).min_by(|a, b| a.1.total_cmp(&b.1)).map(|n| n.0)
-        } else {
+        let name = l.font.clone().or_else(|| self.known.get(&l.key).cloned());
+        let live = if !l.upright { None } else if let Some(n) = &name { self.written(&l, &text, n, 0.06).map(|n| n.0) } else {
             // la libreria non dice come si chiama: fra i nomi del file vale quello che dà le stesse lettere
-            let best = self.old.iter().filter_map(|o| self.written(&l, &text, o, 0.06).map(|(n, off)| (off, n, o.clone()))).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|b| b.0 < 0.03);
-            best.map(|(_, n, o)| { if text.chars().count() > 3 { self.known.insert(l.key, o); } n })
+            let best = |v: &[String], tol: f64| v.iter().filter_map(|o| self.written(&l, &text, o, tol).map(|(n, off)| (off, n, o.clone()))).min_by(|a, b| a.0.total_cmp(&b.0));
+            let own = if l.fake { None } else { best(&self.old, 0.06).filter(|b| b.0 < 0.03) };
+            // un carattere nominato ma non incluso arriva con le lettere di uno di riserva, solo simile
+            let sure = own.as_ref().filter(|_| text.chars().count() > 3).map(|b| b.2.clone());
+            let node = own.or_else(|| best(&self.absent, 0.3)).map(|b| b.1);
+            if let Some(n) = sure { self.known.insert(l.key, n); }
+            node
         };
-        if live.is_none() && !text.is_empty() { if let Some(n) = name { self.missing.insert(n); } else { self.missing.extend(if l.fake { &self.absent } else { &self.old }.iter().filter(|o| crate::text::by_postscript(o).is_none()).cloned()) } }
+        if live.is_none() && !text.is_empty() {
+            if let Some(n) = name { self.missing.insert(n); } else {
+                let v: Vec<String> = if l.fake { &self.absent } else { &self.old }.iter().chain(&self.absent).filter(|o| crate::text::by_postscript(o).is_none()).cloned().collect();
+                self.missing.extend(v);
+            }
+        }
         let mut n = live.unwrap_or_else(|| {
             let name: String = text.chars().filter(|c| !c.is_control()).take(40).collect();
             Node::new(if name.trim().is_empty() { tr("ui.text") } else { &name }, Kind::Path(bez_to_subs(&l.path)), l.style.clone())
@@ -995,16 +1003,17 @@ mod tests {
     }
     #[test]
     fn text_stays_text_when_the_font_is_here() {
-        let Some((font, family)) = ["DejaVuSans", "ArialMT", "LiberationSans", "Helvetica"].iter().find_map(|n| crate::text::by_postscript(n).map(|f| (*n, f.0))) else { return };
+        // tutti quelli che ci sono: su Windows e macOS c'è Arial, che la libreria sostituisce in un altro modo
+        for (font, family) in ["DejaVuSans", "ArialMT", "Arial", "TimesNewRomanPSMT", "CourierNewPSMT", "Verdana", "LiberationSans"].iter().filter_map(|n| crate::text::by_postscript(n).map(|f| (*n, f.0))) {
         // non incorporato: si usa quello installato
         let wide = |c: u8| crate::text::advance(&Text { s: (c as char).to_string(), family: family.clone(), size: 1000., weight: 400, italic: false, box_w: None, align: 0, line_h: 1.25, spacing: 0., dir: Dir::Horizontal, orient: Orient::Auto, on_path: None, runs: vec![] }).round().to_string();
         let w = (32..=126).map(wide).collect::<Vec<_>>().join(" ");
         let d = open("BT 0 0 1 rg /F 24 Tf 20 50 Td (Listino 2027) Tj ET", "/Font<</F 5 0 R>>", &[&format!("<</Type/Font/Subtype/TrueType/BaseFont/{font}/Encoding/WinAnsiEncoding/FirstChar 32/LastChar 126/Widths[{w}]/FontDescriptor<</Type/FontDescriptor/FontName/{font}/Flags 32>>>>")]);
         let k = kids(&d);
-        assert_eq!(k.len(), 1);
-        if font == "Helvetica" { return }
-        let Kind::Text(t) = &k[0].kind else { panic!("{:?}", k[0].name) };
+        assert_eq!(k.len(), 1, "{font}");
+        let Kind::Text(t) = &k[0].kind else { panic!("{font}: {:?}", k[0].name) };
         assert!(t.s == "Listino 2027" && t.family == family && (t.size - 32.).abs() < 0.01, "{t:?}");
+        }
     }
     #[test]
     fn refuses_what_it_cannot_read() {
