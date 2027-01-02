@@ -174,6 +174,11 @@ fn tabs(ui: &mut Ui, cur: &mut u8, names: &[&str]) {
     }
     ui.add_space(3.);
 }
+/// Contenuto di una sezione della colonna. La barra di scorrimento ha il suo spazio a destra: non copre mai colori e pulsanti.
+fn column(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    let side = |left, right, y| egui::Margin { left, right, top: y, bottom: y };
+    egui::Frame::new().inner_margin(side(9, 2, 4)).show(ui, |ui| egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).show(ui, |ui| egui::Frame::new().inner_margin(side(0, 12, 0)).show(ui, add)));
+}
 fn when(t: u64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     match now.saturating_sub(t) {
@@ -198,33 +203,32 @@ impl App {
         egui::SidePanel::right("pannelli").resizable(true).default_width(316.).width_range(270. ..=460.).frame(f).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 4.;
             let h = ui.available_height();
-            let pad = egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 4));
             egui::TopBottomPanel::top("p1").resizable(true).default_height(236.).height_range(215. ..=(h - 270.).clamp(240., 510.)).frame(f).show_inside(ui, |ui| {
                 tabs(ui, &mut self.pn.tab1, &[tr("ui.color"), tr("ui.swatches"), tr("ui.patterns"), tr("ui.gradient")]);
                 let picker_height = (ui.available_height() - 106.).clamp(80., 320.);
-                pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s1").auto_shrink(false).show(ui, |ui| self.on_part(|a| match a.pn.tab1 {
+                column(ui, "s1", |ui| self.on_part(|a| match a.pn.tab1 {
                     0 => a.color_panel(ui, picker_height),
                     1 => a.swatches(ui),
                     2 => a.pattern_swatches(ui),
                     _ => a.gradient_panel(ui),
-                })));
+                }));
             });
             egui::TopBottomPanel::bottom("p3").resizable(true).default_height(h * 0.34).height_range(120. ..=(h - 420.).max(121.)).frame(f).show_inside(ui, |ui| {
                 icon_tabs(ui, &mut self.pn.tab3, &[(icons::LAYERS, tr("ui.layers")), (icons::WATCH, tr("ui.history")), (icons::CARD, tr("ui.versions")), (icons::PAGE_PLUS, tr("ui.artboards"))]);
                 self.pn.over = None;
                 match self.pn.tab3 {
                     0 => self.layers(ui),
-                    k => { pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s3").auto_shrink(false).show(ui, |ui| match k { 1 => self.history_panel(ui), 2 => self.versions(ui), _ => self.boards(ui) })); }
+                    k => column(ui, "s3", |ui| match k { 1 => self.history_panel(ui), 2 => self.versions(ui), _ => self.boards(ui) }),
                 }
             });
             egui::CentralPanel::default().frame(f).show_inside(ui, |ui| {
                 icon_tabs(ui, &mut self.pn.tab2, &[(icons::SLIDERS, tr("ui.properties")), (icons::LOOK, tr("ui.appearance")), (icons::SPARKLE, tr("ui.effects")), (icons::LINK, tr("ui.constraints"))]);
-                pad.show(ui, |ui| egui::ScrollArea::vertical().id_salt("s2").auto_shrink(false).show(ui, |ui| match self.pn.tab2 {
+                column(ui, "s2", |ui| match self.pn.tab2 {
                     0 => self.on_part(|a| a.props(ui)),
                     1 => self.on_part(|a| a.appearance(ui)),
                     2 => self.effects(ui),
                     _ => self.constraint_panel(ui),
-                }));
+                });
             });
         });
     }
@@ -377,6 +381,8 @@ impl App {
             ui.spacing_mut().item_spacing = vec2(4., 4.);
             for (i, c) in v.iter().enumerate() {
                 let (r, resp) = ui.allocate_exact_size(vec2(24., 24.), Sense::click());
+                // come nascerà in questo documento: in uno CMYK le tinte RGB si convertono
+                let c = &color::native(c.clone());
                 ui.painter().rect_filled(r, 2., c32(c));
                 if let Space::Spot(..) = c.space { ui.painter().circle_filled(r.right_bottom() - vec2(5., 5.), 3., Color32::WHITE); }
                 if resp.hovered() { ui.painter().rect_stroke(r, 2., Line::new(2_f32, Color32::WHITE), StrokeKind::Outside); }
@@ -569,6 +575,7 @@ impl App {
                 ui.label(tr("ui.document_colors"));
                 ui.selectable_value(&mut cm, false, "RGB").on_hover_text(tr("ui.rgb_hint"));
                 ui.selectable_value(&mut cm, true, "CMYK").on_hover_text(tr("ui.cmyk_hint"));
+                question(ui, tr("ui.color_mode_help"));
             });
             if cm != self.t().doc.cmyk { self.change(tr("ui.document_colors"), |d| d.cmyk = cm); self.pn.color_mode(cm) }
             if cm && ui.button(tr("ui.convert_existing_colors")).clicked() { self.change(tr("ui.convert_existing_colors"), ops::all_to_cmyk) }
@@ -601,7 +608,7 @@ impl App {
                 ui.end_row();
             });
         }
-        ui.horizontal(|ui| self.align_bar(ui));
+        ui.horizontal_wrapped(|ui| self.align_bar(ui));
         ui.horizontal(|ui| {
             if ui.button(tr("ui.distribute_horiz")).clicked() { self.act(tr("ui.distribute"), |d, s| { ops::distribute(d, s, false); None }) }
             if ui.button(tr("ui.distribute_vert")).clicked() { self.act(tr("ui.distribute"), |d, s| { ops::distribute(d, s, true); None }) }
@@ -1614,6 +1621,15 @@ pub fn dir_buttons(ui: &mut Ui, d: &mut Dir) {
     }
 }
 
+/// Punto di domanda con una spiegazione, che appare appena ci passi sopra.
+fn question(ui: &mut Ui, text: &str) {
+    let (r, resp) = ui.allocate_exact_size(vec2(18., 18.), Sense::click());
+    let c = Color32::from_gray(if resp.hovered() { 245 } else { 170 });
+    ui.painter().circle_stroke(r.center(), 7.5, Line::new(1.2_f32, c));
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "?", FontId::proportional(11.), c);
+    if resp.hovered() { resp.show_tooltip_ui(|ui| { ui.set_max_width(330.); ui.label(text); }) }
+}
+
 // Stato dell'editor: la cronologia è condivisa fra i documenti della sessione.
 #[derive(Clone, Default)]
 struct Picker {
@@ -1722,6 +1738,17 @@ fn hsb_area(ui: &mut Ui, picker: &mut Picker, c: &mut Color, height: f32, inline
     let hx = hb.min.x + h.h * hb.width();
     ui.painter().rect_stroke(egui::Rect::from_center_size(pos2(hx, hb.center().y), vec2(5., 16.)), 1., Line::new(1.5_f32, Color32::WHITE), StrokeKind::Middle);
     if inline && resp.double_clicked() { picker.large = true }
+    // in un documento CMYK i colori più accesi non si possono stampare: si vede subito quello che si avrà davvero
+    let (want, real) = (hsb_pixel(h.h, h.s, h.v), c32(c));
+    if want.to_array().iter().zip(real.to_array()).take(3).any(|(a, b)| a.abs_diff(b) > 10) {
+        let g = ui.painter().layout_no_wrap("CMYK".into(), FontId::proportional(10.5), Color32::from_gray(235));
+        let r = egui::Rect::from_min_size(b.left_bottom() + vec2(5., -23.), vec2(g.size().x + 30., 18.));
+        let p = ui.painter();
+        p.rect_filled(r, 4., Color32::from_gray(40));
+        p.rect(egui::Rect::from_min_size(r.min + vec2(3., 3.), vec2(18., 12.)), 2., Color32::from_rgb(real.r(), real.g(), real.b()), Line::new(1_f32, Color32::from_gray(200)), StrokeKind::Inside);
+        p.galley(pos2(r.min.x + 25., r.center().y - g.size().y / 2.), g, Color32::WHITE);
+        ui.interact(r, ui.id().with(("stampa", inline)), Sense::hover()).on_hover_text(trf("ui.picker_gamut", &[color::hex(c)]));
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.;
         ui.spacing_mut().interact_size.x = 36.;

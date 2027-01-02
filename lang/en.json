@@ -385,7 +385,9 @@
   "ui.persp_fz": "Height above the floor",
   "ui.delete_all_guides": "Delete all guides",
   "ui.delete_guides": "Delete guides",
-  "ui.screen_colors": "Screen colors",
+  "ui.print_preview": "Print preview",
+  "ui.print_preview_off": "Off",
+  "ui.color_mode_help": "RGB is for screens: websites, apps, video, social media. Colors are made with light, so they can be very bright. If you are not sure, choose this.\n\nCMYK is for paper: flyers, business cards, books. Colors are made with four inks: cyan, magenta, yellow and black. Ink cannot be as bright as a screen, so vivid blues, greens and pinks look duller. That is normal: it is close to what you will get on paper.\n\nSwitching does not touch the colors already in the drawing, only the new ones. In CMYK, a button below converts the existing ones too.",
   "ui.cmyk_proof_with_overprint": "CMYK proof with overprint",
   "ui.cyan": "Cyan",
   "ui.magenta": "Magenta",
@@ -1189,5 +1191,7 @@
   "ui.build_zones": "Merge regions",
   "ui.build_zones_hint": "Drag across closed regions to make them one shape. Alt deletes them.",
   "ui.build_erase": "Delete regions",
-  "ui.build_too_many": "Too many lines at once: select only the shapes to work on."
+  "ui.build_too_many": "Too many lines at once: select only the shapes to work on.",
+  "ui.morph_group": "A group can be morphed if it only has shapes and text: no images, charts or clips, and not too many objects",
+  "ui.picker_gamut": "CMYK document: this color is too vivid to print. The closest one is used, {0}. To work with screen colors, choose RGB in Properties with nothing selected."
 }

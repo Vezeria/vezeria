@@ -385,7 +385,9 @@
   "ui.persp_fz": "Altezza dal pavimento",
   "ui.delete_all_guides": "Elimina le guide",
   "ui.delete_guides": "Elimina guide",
-  "ui.screen_colors": "Colori dello schermo",
+  "ui.print_preview": "Anteprima di stampa",
+  "ui.print_preview_off": "Disattivata",
+  "ui.color_mode_help": "RGB è per gli schermi: siti, app, video, social. I colori sono fatti di luce, quindi possono essere molto accesi. Se non sai quale scegliere, usa questo.\n\nCMYK è per la carta: volantini, biglietti da visita, libri. I colori sono fatti con quattro inchiostri: ciano, magenta, giallo e nero. L'inchiostro non può essere acceso come uno schermo, quindi blu, verdi e rosa vivaci diventano più spenti. È normale: si avvicina a quello che avrai sulla carta.\n\nCambiare modalità non tocca i colori già nel disegno, solo quelli nuovi. In CMYK, un pulsante qui sotto converte anche quelli che ci sono già.",
   "ui.cmyk_proof_with_overprint": "Prova di stampa CMYK e sovrastampa",
   "ui.cyan": "Ciano",
   "ui.magenta": "Magenta",
@@ -1189,5 +1191,7 @@
   "ui.build_zones": "Unisci zone",
   "ui.build_zones_hint": "Trascina sulle zone chiuse per farne una figura sola. Con Alt le elimina.",
   "ui.build_erase": "Elimina zone",
-  "ui.build_too_many": "Troppe linee insieme: seleziona solo le figure su cui lavorare."
+  "ui.build_too_many": "Troppe linee insieme: seleziona solo le figure su cui lavorare.",
+  "ui.morph_group": "Un gruppo si trasforma se contiene solo forme e testi: niente immagini, grafici o ritagli, e non troppi oggetti",
+  "ui.picker_gamut": "Documento CMYK: questo colore non si può stampare così acceso. Si usa il più vicino, {0}. Per lavorare con i colori dello schermo scegli RGB in Proprietà, senza niente di selezionato."
 }

@@ -843,12 +843,13 @@ impl App {
         });
     }
     pub fn make_blend(&mut self, a: Id, b: Id) {
+        let group = [a, b].iter().any(|i| self.t().doc.node(*i).is_some_and(|n| n.children().is_some()));
         let id = self.change(tr("ui.blend"), |d| ops::blend(d, a, b, 6));
         match id {
             Some(i) => self.tab().sel = vec![i],
             None => {
                 self.undo(false);
-                self.say(tr("ui.a_blend_needs_two_different_shapes"));
+                self.say(tr(if group { "ui.morph_group" } else { "ui.a_blend_needs_two_different_shapes" }));
             }
         }
     }
@@ -1028,7 +1029,8 @@ impl App {
                 if it(ui, tr("ui.delete_all_guides"), "") { self.change(tr("ui.delete_guides"), |d| d.guides.clear()) }
                 ui.separator();
                 let old = self.proof.clone();
-                ui.radio_value(&mut self.proof, Proof::Off, tr("ui.screen_colors"));
+                ui.weak(tr("ui.print_preview"));
+                ui.radio_value(&mut self.proof, Proof::Off, tr("ui.print_preview_off"));
                 ui.radio_value(&mut self.proof, Proof::Cmyk, tr("ui.cmyk_proof_with_overprint"));
                 for (i, n) in [tr("ui.cyan"), tr("ui.magenta"), tr("ui.yellow"), tr("ui.black")].iter().enumerate() {
                     ui.radio_value(&mut self.proof, Proof::Plate(i), trf("ui.plate", &[n.to_string()]));
@@ -1510,7 +1512,7 @@ impl eframe::App for App {
                     let r = egui::Frame::new().fill(Color32::from_gray(if on { 66 } else { 48 })).inner_margin(egui::Margin::symmetric(9, 4)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 7.;
                         let c = Color32::from_gray(if on { 240 } else { 170 });
-                        let r = ui.add(egui::Label::new(egui::RichText::new(format!("{}  {:.0}%", self.tabs[i].title(), self.tabs[i].zoom * 100.)).color(c)).sense(egui::Sense::click()).selectable(false));
+                        let r = ui.add(egui::Label::new(egui::RichText::new(format!("{}  {:.0}% · {}", self.tabs[i].title(), self.tabs[i].zoom * 100., if self.tabs[i].doc.cmyk { "CMYK" } else { "RGB" })).color(c)).sense(egui::Sense::click()).selectable(false));
                         if r.clicked() && !on { self.deco_finish(); self.cur = i; self.cv.reset() }
                         if ui.add(egui::Label::new(egui::RichText::new("×").color(c)).sense(egui::Sense::click()).selectable(false)).clicked() { close = Some(i) }
                     });

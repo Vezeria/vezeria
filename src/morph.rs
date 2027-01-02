@@ -166,14 +166,67 @@ fn sharp(n: &Node) -> Option<(BezPath, Corners)> {
 }
 /// Sagoma di un oggetto che può fare da estremo; di un grafo, tutto quello che produce.
 pub fn outline(doc: &Doc, n: &Node) -> Option<BezPath> {
-    let Kind::Graph(g) = &n.kind else { return crate::scene::node_path(doc, n) };
+    let g = match &n.kind {
+        Kind::Graph(g) => g,
+        // una rete di sole linee non ha zone colorate: la sua sagoma sono i bordi
+        Kind::Net(net) if net.faces.iter().all(|f| f.paint.is_none()) => return Some(net.edges_path()),
+        Kind::Group { children, .. } => {
+            let b: BezPath = children.iter().filter(|c| c.visible).filter_map(|c| Some(c.xf * outline(doc, c)?)).flat_map(|b| b.elements().to_vec()).collect();
+            return (!b.elements().is_empty()).then_some(b);
+        }
+        _ => return crate::scene::node_path(doc, n),
+    };
     let b: BezPath = g.eval(&|id| crate::scene::obj_items(doc, id)).iter().flat_map(|i| i.path.elements().iter().copied()).collect();
     (!b.elements().is_empty()).then_some(b)
 }
+/// Un gruppo non ha una sagoma sola: per la metamorfosi diventa una rete a bordi condivisi, con una zona per colore.
+/// Gli altri oggetti restano come sono. `None`: dentro c'è qualcosa che non ha un contorno, come un'immagine, o troppe forme.
+pub fn whole(doc: &Doc, n: &Node) -> Option<Node> {
+    let Kind::Group { children, clip, .. } = &n.kind else { return Some(n.clone()) };
+    fn fine(v: &[std::sync::Arc<Node>]) -> bool { v.iter().filter(|c| c.visible).all(|c| match &c.kind { Kind::Group { children, clip, .. } => !clip && fine(children), _ => crate::scene::repeatable(c) }) }
+    if *clip || !fine(children) { return None }
+    let mut shown = children.iter().filter(|c| c.visible);
+    // un gruppo con un oggetto solo è quell'oggetto
+    if let (Some(c), None) = (shown.next(), shown.next()) {
+        let mut c = whole(doc, c)?;
+        (c.xf, c.opacity) = (n.xf * c.xf, c.opacity * n.opacity);
+        return Some(c);
+    }
+    let v = crate::scene::looks(doc, &Node { xf: Affine::IDENTITY, ..n.clone() }, Affine::IDENTITY);
+    if v.is_empty() || v.iter().map(|i| i.path.elements().len()).sum::<usize>() > 12_000 { return None }
+    let empty = vec![];
+    let seen = |i: &crate::nodes::Item| i.style.as_ref().unwrap_or(&empty).iter().filter(|s| s.visible && s.opacity > 0.).cloned().collect::<Style>();
+    let look: Vec<Style> = v.iter().map(seen).collect();
+    let fills = |s: &Style| s.iter().filter(|s| matches!(s.look, Look::Fill { .. })).cloned().collect::<Style>();
+    let lines = |s: &Style| s.iter().filter(|s| matches!(s.look, Look::Stroke(_))).cloned().collect::<Style>();
+    let solid = |s: &AppItem| { let mut p = s.paint().clone(); if s.opacity < 1. { p.colors_mut().into_iter().for_each(|c| c.a *= s.opacity) } p };
+    // con lo stesso contorno dappertutto le linee restano linee; altrimenti ognuna diventa una zona del suo colore
+    let same = look.iter().all(|s| lines(s) == lines(&look[0])) && lines(&look[0]).iter().all(|s| matches!(&s.look, Look::Stroke(k) if k.plain()));
+    let bare = lines(&look[0]).is_empty();
+    let open = v.iter().any(|i| bez_to_subs(&i.path).iter().any(|s| !s.closed));
+    let boxes: Vec<Rect> = v.iter().map(|i| path_bbox(&i.path)).collect();
+    // due forme dello stesso colore una sull'altra: in una rete la linea che le separa sparirebbe
+    let hides = || (0..v.len()).any(|i| (0..i).any(|j| fills(&look[i]).last().map(solid) == fills(&look[j]).last().map(solid) && boxes[i].intersect(boxes[j]).area() > 0.));
+    let keep = same && (bare || !open && !hides());
+    let mut l = vec![];
+    for (i, s) in v.iter().zip(&look) {
+        let f = fills(s);
+        for a in &f { l.push(netmorph::layer(&i.path, matches!(a.look, Look::Fill { evenodd: true, .. }), Some(solid(a)))) }
+        if keep { if f.is_empty() { l.push(netmorph::layer(&i.path, true, None)) } continue }
+        for a in lines(s) { if let Look::Stroke(k) = &a.look { l.push(netmorph::layer(&geom::stroke_outline(&i.path, k, 0.05), false, Some(solid(&a)))) } }
+    }
+    let net = netmorph::joined(l)?;
+    if net.edges.is_empty() || net.edges.len() > 3000 { return None }
+    let mut o = Node::new(&n.name, Kind::Net(net), if keep { lines(&look[0]) } else { vec![] });
+    o.xf = n.xf;
+    Some(o)
+}
 /// Tutto ciò che serve per ricavare ogni passaggio fra due oggetti. `xf` di `a` e `b` porta a coordinate comuni.
-pub struct Between { m: Morph, /** se uno dei due è una rete, anche i passaggi lo sono */ net: Option<NetMorph>, round: Option<(f64, f64, Which)>, sa: Style, sb: Style, ra: Rect, rb: Rect }
+pub struct Between { m: Morph, /** se uno dei due è una rete, anche i passaggi lo sono */ net: Option<NetMorph>, /** il contorno è di una forma sola: non passa fra le zone dell'altra */ rim: bool, round: Option<(f64, f64, Which)>, sa: Style, sb: Style, ra: Rect, rb: Rect }
 impl Between {
     pub fn new(doc: &Doc, a: &Node, b: &Node) -> Option<Between> {
+        let group = |n: &Node| matches!(n.kind, Kind::Group { .. });
+        if group(a) || group(b) { return Between::new(doc, &whole(doc, a)?, &whole(doc, b)?) }
         let (pa, pb) = (a.xf * outline(doc, a)?, b.xf * outline(doc, b)?);
         let (ra, rb) = (path_bbox(&pa), path_bbox(&pb));
         let (sa, sb) = (crate::ops::world_style(a, a.xf), crate::ops::world_style(b, b.xf));
@@ -187,6 +240,10 @@ impl Between {
             if !twins { m.melt(matches!(b.kind, Kind::Net(_) | Kind::Graph(_)), ra, rb) }
             Some(m)
         }).flatten();
+        let lined = |s: &Style| s.iter().any(|s| s.visible && matches!(s.look, Look::Stroke(_)));
+        let parted = |n: &Node, s: &Style| !lined(s) && matches!(&n.kind, Kind::Net(n) if n.faces.len() > 1);
+        let single = |n: &Node, s: &Style| lined(s) && !matches!(n.kind, Kind::Net(_) | Kind::Graph(_));
+        let rim = single(a, &sa) && parted(b, &sb) || single(b, &sb) && parted(a, &sa);
         // senza riempimento un anello è comunque un anello
         let eo = |s: &Style| s.iter().rev().find_map(|s| if let (true, Look::Fill { evenodd, .. }) = (s.visible, &s.look) { Some(*evenodd) } else { None }).unwrap_or(true);
         let (ea, eb) = (eo(&sa), eo(&sb));
@@ -200,7 +257,7 @@ impl Between {
                 }
             }
         }
-        Some(Between { m: m.unwrap_or_else(|| Morph::filled(&pa, &pb, ea, eb)), net, round, sa, sb, ra, rb })
+        Some(Between { m: m.unwrap_or_else(|| Morph::filled(&pa, &pb, ea, eb)), net, rim, round, sa, sb, ra, rb })
     }
     /// L'oggetto a metà strada: un tracciato, o una rete se si parte da una rete o ci si arriva.
     pub fn node(&self, t: f64) -> Node {
@@ -218,6 +275,11 @@ impl Between {
             if let Some(v) = net.split(t, self.ra, self.rb) {
                 let edge = (!s.is_empty()).then(|| (v[0].0.clone(), s));
                 return v.into_iter().map(|(b, p)| (b, p.map(AppItem::fill).into_iter().collect())).chain(edge).filter(|x| !x.1.is_empty()).flat_map(|(b, s)| shape(&b, s)).collect();
+            }
+            let rim = if self.rim && !s.is_empty() { net.rim(t) } else { None };
+            if let (Some(r), Some((n, top))) = (&rim, rim.as_ref().and_then(|_| net.at(t, self.ra, self.rb, false))) {
+                let one = |n: Network| Node::new(crate::i18n::tr("ui.network"), Kind::Net(n), vec![]);
+                return [Some(one(n)), top.map(one)].into_iter().flatten().chain(shape(r, s)).collect();
             }
             if let Some((n, top)) = net.at(t, self.ra, self.rb, !s.is_empty()) {
                 let one = |n: Network, s: Style| Node::new(crate::i18n::tr("ui.network"), Kind::Net(n), s);

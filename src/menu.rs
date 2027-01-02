@@ -56,7 +56,8 @@ fn joined(d: &mut Doc, s: &[Id]) -> Result<Vec<Id>, String> {
 }
 fn morph(d: &mut Doc, s: &[Id]) -> Result<Vec<Id>, String> {
     let [a, b] = ops::shapes(d, s)[..] else { return Err(tr("ui.a_blend_needs_two_different_shapes").into()) };
-    ops::blend(d, a, b, 6).map(|i| vec![i]).ok_or(tr("ui.a_blend_needs_two_different_shapes").into())
+    let group = [a, b].iter().any(|i| d.node(*i).is_some_and(|n| n.children().is_some()));
+    ops::blend(d, a, b, 6).map(|i| vec![i]).ok_or(tr(if group { "ui.morph_group" } else { "ui.a_blend_needs_two_different_shapes" }).into())
 }
 use Need::*;
 const fn i(key: &'static str, sc: &'static str, need: Need, run: Run) -> Item { Item { key, sc, need, run } }
@@ -151,6 +152,8 @@ impl App {
         let need = if empty { 180. } else if n > 1 { 826. } else { 510. } + if persp::placed(&self.t().doc, &self.t().sel).is_empty() { 0. } else { 120. };
         at.y = at.y.min(scr.bottom() - need).max(scr.top() + 6.);
         self.cv.menu = Some(Menu { at, many: n > 1, empty, hover: None, shown: None, result: vec![], quiet: None, rev, fresh: true, held: false, spot: None, wall: false });
+        // si parte sempre da metà strada, non da dove era rimasto il cursore l'ultima volta
+        self.cv.half = 0.5;
     }
     /// Menu della Griglia prospettica: di fianco alla figura, all'altezza del puntatore, così l'anteprima si vede.
     pub fn open_plane_menu(&mut self, at: Pos2, scr: egui::Rect, to_screen: impl Fn(Point) -> Pos2) {
@@ -335,13 +338,14 @@ impl App {
                 let two = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary) && i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p) && p.x < r.rect.left() + 168.));
                 if two { half = 50. }
                 yes = ui.add(egui::Button::new(RichText::new(tr("ui.morph_accept")).color(Color32::WHITE)).fill(Color32::from_rgb(38, 132, 255))).clicked();
-                r.dragged()
-            }).inner).inner
+            }));
         });
+        // tenendo premuto il cursore, anche senza muoverlo, la barra non deve spostarsi: scivolando sotto il puntatore cambierebbe valore da sola
+        let held = ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(|p| a.response.rect.contains(p)));
         // mentre si trascina il cursore resta fermo sotto il puntatore; poi raggiunge la figura
-        let step = if a.inner { 0. } else { 1. - (-18. * ctx.input(|i| i.stable_dt)).exp() };
+        let step = if held { 0. } else { 1. - (-18. * ctx.input(|i| i.stable_dt)).exp() };
         let next = spot + (goal - spot) * step;
-        if !a.inner && (goal - next).length() > 0.5 { ctx.request_repaint() }
+        if !held && (goal - next).length() > 0.5 { ctx.request_repaint() }
         if let Some(m) = &mut self.cv.menu { m.spot = Some(if (goal - next).length() > 0.5 { next } else { goal }) }
         let half_item = RELATE.iter().find(|x| x.key == HALF).unwrap();
         if half != was { self.cv.half = half / 100.; self.try_out(half_item) }

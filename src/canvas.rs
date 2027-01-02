@@ -1441,6 +1441,8 @@ impl App {
             Tool::Node => CursorIcon::Default,
             Tool::Text => CursorIcon::Text,
             Tool::Zoom => CursorIcon::ZoomIn,
+            // al suo posto c'è un cerchio largo quanto il tratto
+            Tool::Brush | Tool::Pencil | Tool::Eraser => CursorIcon::None,
             _ => CursorIcon::Crosshair,
         }
     }
@@ -2941,6 +2943,24 @@ impl App {
                     p.add(egui::Shape::mesh(e));
                     line(p, v, k.zone_path(i), Line::new(2_f32, c));
                 }
+            }
+        }
+        if let (Tool::Brush | Tool::Pencil | Tool::Eraser, Some(m), false) = (self.tool, mouse, self.cv.dropper) {
+            let moving = matches!(self.cv.drag, Some((Drag::Pan(..), _))) || p.ctx().input(|i| i.key_down(Key::Space)) && self.cv.drag.is_none() && !p.ctx().wants_keyboard_input();
+            if !moving {
+                let r = (self.cv.size * v.z / 2.) as f32;
+                let (dark, light) = (Color32::from_black_alpha(210), Color32::from_white_alpha(230));
+                // chiaro fuori e scuro dentro: si vede su qualunque colore
+                p.circle_stroke(m, r.max(1.) + 1., Line::new(1_f32, light));
+                p.circle_stroke(m, r.max(1.), Line::new(1_f32, dark));
+                // un cerchio minuscolo si perderebbe: quattro tacche lo indicano; in uno enorme un punto segna il centro
+                if r < 5. {
+                    for d in [vec2(1., 0.), vec2(-1., 0.), vec2(0., 1.), vec2(0., -1.)] {
+                        let l = [m + d * (r + 4.), m + d * (r + 9.)];
+                        p.line_segment(l, Line::new(3_f32, light));
+                        p.line_segment(l, Line::new(1_f32, dark));
+                    }
+                } else if r > 40. { p.circle(m, 1.5, dark, Line::new(1_f32, light)); }
             }
         }
         if self.tool == Tool::Knife {

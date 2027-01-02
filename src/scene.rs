@@ -223,8 +223,8 @@ pub fn repeatable(n: &Node) -> bool {
         _ => n.base_path().is_some(),
     }
 }
-/// Pezzi di un oggetto del documento, come si vede, centrati sull'origine: li usano i grafi procedurali.
-pub fn obj_items(doc: &Doc, id: Id) -> Option<Vec<Item>> {
+/// Tracciati e aspetto di tutto ciò che c'è in un oggetto, dal basso in alto; `w` porta alle coordinate volute.
+pub fn looks(doc: &Doc, n: &Node, w: Affine) -> Vec<Item> {
     fn rec(doc: &Doc, n: &Node, w: Affine, alpha: f32, out: &mut Vec<Item>) {
         if !repeatable(n) { return }
         let a = alpha * n.opacity;
@@ -246,9 +246,14 @@ pub fn obj_items(doc: &Doc, id: Id) -> Option<Vec<Item>> {
             },
         }
     }
-    let n = doc.node(id)?;
     let mut v = vec![];
-    rec(doc, n, doc.world(id), 1., &mut v);
+    rec(doc, n, w, 1., &mut v);
+    v
+}
+/// Pezzi di un oggetto del documento, come si vede, centrati sull'origine: li usano i grafi procedurali.
+pub fn obj_items(doc: &Doc, id: Id) -> Option<Vec<Item>> {
+    let n = doc.node(id)?;
+    let mut v = looks(doc, n, doc.world(id));
     let c = v.iter().map(|i| path_bbox(&i.path)).reduce(|a, b| a.union(b))?.center().to_vec2();
     let a = Affine::translate(-c);
     for i in &mut v {

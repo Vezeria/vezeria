@@ -205,3 +205,114 @@ fn every_pair() {
     println!("{} problemi", bad.len());
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
+
+/// Forme e gruppi di prova per la forma intermedia: tinte, gradienti di tipo diverso, buchi, linee, reti.
+#[cfg(test)]
+mod between {
+    use crate::{color::Proof, model::*, ops, raster, scene};
+    use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
+    fn star(c: Point, r: f64, n: usize) -> BezPath { let mut b = BezPath::new(); for i in 0..n * 2 { let p = c + Vec2::from_angle(i as f64 / n as f64 * std::f64::consts::PI - 1.57) * if i % 2 == 0 { r } else { r * 0.42 }; if i == 0 { b.move_to(p) } else { b.line_to(p) } } b.close_path(); b }
+    fn solid(r: f32, g: f32, b: f32) -> AppItem { AppItem::fill(Paint::Solid(Color::rgb(r, g, b))) }
+    fn grad(kind: GradKind, p0: Point, p1: Point) -> AppItem { AppItem::fill(Paint::Grad { kind, stops: vec![Stop { t: 0., color: Color::rgb(1., 0.8, 0.) }, Stop { t: 1., color: Color::rgb(0.8, 0., 0.4) }], p0, p1, ratio: 1., spread: Spread::Pad, focus: Vec2::ZERO }) }
+    fn path(b: &BezPath, s: Style) -> Node { Node::new("p", Kind::Path(bez_to_subs(b)), s) }
+    fn line(w: f64) -> AppItem { AppItem::stroke(Stroke::new(Color::rgb(0.1, 0.1, 0.4), w)) }
+    fn group(v: Vec<Node>) -> Node { Node::group("g", v.into_iter().map(Into::into).collect(), false) }
+    /// Ogni oggetto sta attorno a `c`.
+    fn cast(c: Point) -> Vec<(&'static str, Node)> {
+        let at = |x: f64, y: f64| c + Vec2::new(x, y);
+        let ring = |c: Point, r: f64| { let mut b = ellipse_path(c, r, r); b.extend(ellipse_path(c, r * 0.5, r * 0.5).reverse_subpaths().elements().iter().copied()); b };
+        let two = || vec![path(&star(at(-45., -10.), 40., 5), vec![solid(1., 0.5, 0.)]), path(&star(at(45., 15.), 35., 6), vec![solid(0., 0.5, 1.)])];
+        let face = || vec![path(&ellipse_path(c, 60., 50.), vec![solid(1., 0.85, 0.2), line(5.)]), path(&ellipse_path(at(-20., -10.), 8., 10.), vec![solid(0.1, 0.1, 0.1)]), path(&ellipse_path(at(20., -10.), 8., 10.), vec![solid(0.1, 0.1, 0.1)])];
+        let mut turned = group(two());
+        turned.xf = Affine::translate((30., -12.)) * Affine::rotate_about(0.6, c) * Affine::scale_about(0.8, c);
+        let mut inner = group(two());
+        inner.opacity = 0.5;
+        let mut v = vec![
+            ("quadrato", path(&Rect::from_center_size(c, (90., 70.)).to_path(0.1), vec![solid(0., 0.7, 0.3)])),
+            ("stella", path(&star(c, 55., 5), vec![solid(1., 0., 0.), line(4.)])),
+            ("lineare", path(&star(c, 60., 7), vec![grad(GradKind::Linear, at(-60., 0.), at(60., 0.))])),
+            ("radiale", path(&ellipse_path(c, 50., 65.), vec![grad(GradKind::Radial, c, at(50., 0.))])),
+            ("conico", path(&ellipse_path(c, 60., 40.), vec![grad(GradKind::Conic, c, at(50., 0.))])),
+            ("anello", path(&ring(c, 50.), vec![solid(0.5, 0., 0.8)])),
+            ("solo linea", path(&star(c, 50., 5), vec![line(6.)])),
+            ("due stelle", group(two())),
+            ("gruppo girato", turned),
+            ("faccia", group(face())),
+            ("gruppi dentro gruppi", group(vec![inner, path(&ellipse_path(at(0., 70.), 20., 12.), vec![grad(GradKind::Radial, at(0., 70.), at(20., 70.))])])),
+            ("linee", group(vec![path(&star(at(-40., 0.), 35., 5), vec![line(4.)]), path(&star(at(40., 0.), 35., 5), vec![line(4.)])])),
+            ("stesso colore", group(vec![path(&star(at(-15., 0.), 45., 5), vec![solid(0.9, 0.2, 0.2), line(3.)]), path(&star(at(15., 0.), 45., 5), vec![solid(0.9, 0.2, 0.2), line(3.)])])),
+            ("uno solo", group(vec![path(&star(c, 50., 8), vec![solid(0.2, 0.6, 0.6)])])),
+        ];
+        let (mut d, l) = doc();
+        let ids: Vec<Id> = two().into_iter().chain([path(&ellipse_path(at(-45., 20.), 30., 20.), vec![solid(0., 0.8, 0.2)])]).map(|n| ops::add(&mut d, l, n)).collect();
+        let n = ops::network(&mut d, &ids).unwrap();
+        v.push(("rete", d.node(n).unwrap().clone()));
+        v
+    }
+    fn doc() -> (Doc, Id) { let d = Doc::new(900., 400.); let l = d.layers[0].id; (d, l) }
+    fn outline(d: &Doc, v: &[Id]) -> Rect { v.iter().map(|i| path_bbox(&(d.world(*i) * crate::morph::outline(d, d.node(*i).unwrap()).unwrap()))).reduce(|a, b| a.union(b)).unwrap() }
+    fn shot(d: &Doc, c: Point) -> Vec<u8> { raster::render(&scene::build(d, 1., Proof::Off).cmds, Rect::from_center_size(c, (200., 200.)), 1., Some(Color::white()), &Proof::Off).unwrap().data().to_vec() }
+
+    #[test]
+    fn the_shape_stays_where_it_is() {
+        let (ca, cb) = (Point::new(150., 200.), Point::new(700., 180.));
+        let (va, vb) = (cast(ca), cast(cb));
+        let mut slow = (std::time::Duration::ZERO, String::new());
+        for (ka, a) in &va { for (kb, b) in &vb {
+            let (mut d, l) = doc();
+            let (ia, ib) = (ops::add(&mut d, l, a.clone()), ops::add(&mut d, l, b.clone()));
+            let mut first: Option<Point> = None;
+            for i in 0..=20 {
+                let mut e = d.clone();
+                let t0 = std::time::Instant::now();
+                let r = ops::halfway(&mut e, &[ia, ib], i as f64 / 20.).unwrap_or_else(|x| panic!("{ka} -> {kb}: {x}"));
+                if t0.elapsed() > slow.0 { slow = (t0.elapsed(), format!("{ka} -> {kb}")) }
+                let c = outline(&e, &r).center();
+                let f = *first.get_or_insert(c);
+                assert!((c - f).hypot() < 0.01, "{ka} -> {kb} a {i}: {c:?} invece di {f:?}");
+            }
+        } }
+        println!("il più lento: {slow:?}");
+    }
+    #[test]
+    fn the_ends_look_like_the_two_objects() {
+        let (ca, cb) = (Point::new(150., 200.), Point::new(700., 180.));
+        let (va, vb) = (cast(ca), cast(cb));
+        for (ka, a) in &va { for (kb, b) in &vb {
+            if a.children().is_none() && b.children().is_none() { continue }
+            for (t, n, c) in [(0., a, ca), (1., b, cb)] {
+                let (mut d, l) = doc();
+                let (ia, ib) = (ops::add(&mut d, l, a.clone()), ops::add(&mut d, l, b.clone()));
+                let r = ops::halfway(&mut d, &[ia, ib], t).unwrap();
+                let (mut e, l) = doc();
+                let o = ops::add(&mut e, l, n.clone());
+                let (x, y) = (outline(&d, &r).center(), outline(&e, &[o]).center());
+                ops::transform(&mut d, &r, Affine::translate(y - x));
+                let (p, q) = (shot(&d, c), shot(&e, c));
+                let off = p.chunks(4).zip(q.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(a, b)| a.abs_diff(*b) > 60)).count();
+                let ink = q.chunks(4).filter(|p| p[..3] != [255; 3]).count();
+                // le reti smussano un poco le punte dei contorni: conta che zone, colori e spessori siano quelli
+                if off * 100 >= ink * 6 { println!("DIVERSO {ka} -> {kb} a {t}: {off} su {ink}") }
+                assert!(off * 100 < ink * 24, "{ka} -> {kb} a {t}: {off} su {ink}");
+            }
+        } }
+    }
+    #[test]
+    fn groups_morph_in_steps_too() {
+        let (mut d, l) = doc();
+        let v = cast(Point::new(150., 200.));
+        let a = ops::add(&mut d, l, v.iter().find(|x| x.0 == "due stelle").unwrap().1.clone());
+        let b = ops::add(&mut d, l, cast(Point::new(700., 180.)).remove(0).1);
+        let k = ops::blend(&mut d, a, b, 4).unwrap();
+        let Kind::Blend { a, .. } = &d.node(k).unwrap().kind else { panic!() };
+        // il gruppo è diventato una rete con le due stelle e i loro colori
+        assert!(matches!(&a.kind, Kind::Net(n) if n.faces.len() == 2 && n.faces.iter().all(|f| f.paint.is_some())));
+        assert!(scene::local_bounds(&d, d.node(k).unwrap()).width() > 500.);
+        // un'immagine non ha un contorno da trasformare: lo si dice
+        let (mut d, l) = doc();
+        let p = Node::new("i", Kind::Image(ImageData { bytes: Default::default(), w: 10, h: 10, video: None }), vec![]);
+        let g = ops::add(&mut d, l, group(vec![p, path(&star(Point::new(100., 100.), 40., 5), vec![solid(1., 0., 0.)])]));
+        let b = ops::add(&mut d, l, cast(Point::new(700., 180.)).remove(0).1);
+        assert_eq!(ops::halfway(&mut d, &[g, b], 0.5).unwrap_err(), crate::i18n::tr("ui.morph_group"));
+    }
+}

@@ -113,7 +113,7 @@ A graphics card with OpenGL 3.3 or OpenGL ES 3.0 is required. On Linux, the Open
 
 - **Live effects:** offset, round corners, roughen, zigzag, twist, arc, wave, mirror, repeat on a grid (rows, columns, diagonals, bricks) or in a circle, perspective. Values stay editable.
 - **Depth:** 3D extrusion, a 2.5D fold with a visible back side, and a perspective grid with two walls and a floor, seen from outside (a building) or from inside (a room). Double-click a shape to put it in perspective: it slides along its wall, snaps to the grid and to the other shapes there, and follows the grid when you move it. X, Y and Z in Properties.
-- **Live blend (morph):** intermediate steps between two shapes, including their nodes and any kind of gradient. Shared-edge networks keep their regions, holes close, open or merge, and a shape that becomes several splits like a drop. Right-click two shapes to get a single one in between, with a slider for which it resembles more.
+- **Live blend (morph):** intermediate steps between two shapes, including their nodes and any kind of gradient. Shared-edge networks keep their regions, holes close, open or merge, and a shape that becomes several splits like a drop. Right-click two shapes to get a single one in between, with a slider for which it resembles more. Groups work too: they are treated as networks.
 - **Local weave:** choose which object passes on top at each crossing.
 
 ### Arranging

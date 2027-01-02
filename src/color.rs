@@ -41,9 +41,35 @@ pub fn cmyk_to_rgb(c: [f32; 4]) -> [f32; 3] {
     }
     // Senza profilo: miscela multilineare di primari di stampa tipici
     let [c, m, y, k] = c.map(|v| v.clamp(0., 1.));
-    let ink = |v: f32, t: [f32; 3]| t.map(|t| 1. - v * (1. - t));
-    let (a, b, d) = (ink(c, [0.0, 0.62, 0.88]), ink(m, [0.90, 0.0, 0.49]), ink(y, [1.0, 0.93, 0.0]));
-    std::array::from_fn(|i| (a[i] * b[i] * d[i] * (1. - k * 0.92)).clamp(0., 1.))
+    std::array::from_fn(|i| (pass(0, c, i) * pass(1, m, i) * pass(2, y, i) * (1. - k * BLACK)).clamp(0., 1.))
+}
+/// Quanto rosso, verde e blu lasciano passare ciano, magenta e giallo pieni, e quanto ne toglie il nero.
+const INKS: [[f32; 3]; 3] = [[0.0, 0.62, 0.88], [0.90, 0.0, 0.49], [1.0, 0.93, 0.0]];
+const BLACK: f32 = 0.92;
+fn pass(ink: usize, v: f32, ch: usize) -> f32 { 1. - v * (1. - INKS[ink][ch]) }
+/// Con questo nero, gli inchiostri che più si avvicinano al colore, e di quanto sbagliano.
+fn inks(t: [f32; 3], k: f32) -> ([f32; 3], f32) {
+    let g = 1. - k * BLACK;
+    let mut v = [0f32; 3];
+    for _ in 0..40 {
+        let mut step = 0f32;
+        for j in 0..3 {
+            // gli altri due fermi, il migliore per questo si calcola direttamente
+            let (mut a, mut b) = (0., 0.);
+            for (i, t) in t.iter().enumerate() {
+                let p = g * (0..3).filter(|o| *o != j).map(|o| pass(o, v[o], i)).product::<f32>();
+                let s = p * (1. - INKS[j][i]);
+                a += s * (p - t);
+                b += s * s;
+            }
+            let x = if b > 1e-9 { (a / b).clamp(0., 1.) } else { 0. };
+            step = step.max((x - v[j]).abs());
+            v[j] = x;
+        }
+        if step < 1e-4 { break }
+    }
+    let off = (0..3).map(|i| (g * (0..3).map(|o| pass(o, v[o], i)).product::<f32>() - t[i]).powi(2)).sum::<f32>().sqrt();
+    (v, off)
 }
 pub fn rgb_to_cmyk(r: [f32; 3]) -> [f32; 4] {
     if r.iter().all(|v| *v <= 0.001) {
@@ -55,9 +81,44 @@ pub fn rgb_to_cmyk(r: [f32; 3]) -> [f32; 4] {
             return o.map(|v| v.clamp(0., 1.));
         }
     }
-    let k = 1. - r[0].max(r[1]).max(r[2]);
-    let f = |v: f32| ((1. - v - k) / (1. - k).max(1e-6)).clamp(0., 1.);
-    [f(r[0]), f(r[1]), f(r[2]), k]
+    // l'esatto contrario di `cmyk_to_rgb`: un colore stampabile torna identico, per gli altri vale il più vicino.
+    // Si usa più nero possibile: meno inchiostro, e i grigi restano neutri
+    let r = r.map(|v| v.clamp(0., 1.));
+    let most = ((1. - r[0].max(r[1]).max(r[2])) / BLACK).clamp(0., 1.);
+    let (none, best) = inks(r, 0.);
+    let (v, off) = inks(r, most);
+    if off <= best + 0.002 { return [v[0], v[1], v[2], most] }
+    let (mut lo, mut hi, mut out) = (0., most, [none[0], none[1], none[2], 0.]);
+    for _ in 0..7 {
+        let k = (lo + hi) / 2.;
+        let (v, off) = inks(r, k);
+        if off <= best + 0.002 { lo = k; out = [v[0], v[1], v[2], k] } else { hi = k }
+    }
+    out
+}
+#[cfg(test)]
+mod press {
+    use super::*;
+    #[test]
+    fn printable_colors_come_back() {
+        // ogni colore stampabile sopravvive ad andata e ritorno, anche più volte
+        let (mut n, mut worst) = (0, 0f32);
+        for i in 0..7usize.pow(4) {
+            let c: [f32; 4] = std::array::from_fn(|j| (i / 7usize.pow(j as u32) % 7) as f32 / 6.);
+            let a = cmyk_to_rgb(c);
+            if a.iter().all(|v| *v <= 0.001) { continue }
+            let b = cmyk_to_rgb(rgb_to_cmyk(a));
+            worst = worst.max((0..3).map(|i| (a[i] - b[i]).abs()).fold(0., f32::max));
+            n += 1;
+        }
+        assert!(n > 2000 && worst < 0.01, "{worst}");
+        // i grigi restano senza colore
+        for v in 1..10 { let c = rgb_to_cmyk([v as f32 / 10.; 3]); assert!(c[..3].iter().all(|v| *v < 0.01), "{c:?}") }
+        assert_eq!(rgb_to_cmyk([1.; 3]), [0.; 4]);
+        // un azzurro troppo acceso diventa ciano pieno, non blu
+        let c = rgb_to_cmyk([0., 0.733, 1.]);
+        assert!(c[0] > 0.9 && c[1] < 0.02 && c[3] < 0.02, "{c:?}");
+    }
 }
 pub fn to_rgba(c: &Color) -> [f32; 4] {
     let r = match &c.space {

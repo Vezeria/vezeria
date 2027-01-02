@@ -392,6 +392,10 @@ struct Piece { rim: Pairs, holes: Vec<Hole>, a: Skin, b: Skin }
 fn tint(p: &Option<Paint>, q: Point, r: Rect, other: &Color) -> Color {
     match p { Some(p) => crate::morph::sample(p, q, crate::morph::size(r)), None => { let mut c = other.clone(); c.a = 0.; c } }
 }
+fn edge(v: &[Piece], t: f64) -> Option<BezPath> {
+    let v: Vec<(BezPath, Vec<BezPath>)> = v.iter().map(|p| (closed(p.rim.iter().map(|(a, b)| mix(a, b, t))), p.holes.iter().filter_map(|h| h.at(t)).collect())).collect();
+    fused(&v)
+}
 pub struct NetMorph(Kinds, Option<Melt>);
 /// Dall'altra parte c'è un gradiente libero: i colori delle zone ne diventano i punti e i confini si sciolgono.
 struct Melt { dots: Vec<((Point, Color), (Point, Color))>, /** la rete è all'arrivo */ back: bool }
@@ -462,9 +466,10 @@ impl NetMorph {
     pub fn melted(&self, t: f64) -> Option<(BezPath, Paint)> {
         let (Some(m), Kinds::Pieces(v)) = (&self.1, &self.0) else { return None };
         if m.done(t) < 1. - 1e-6 { return None }
-        let v: Vec<(BezPath, Vec<BezPath>)> = v.iter().map(|p| (closed(p.rim.iter().map(|(a, b)| mix(a, b, t))), p.holes.iter().filter_map(|h| h.at(t)).collect())).collect();
-        Some((fused(&v)?, Paint::Freeform(m.at(t))))
+        Some((edge(v, t)?, Paint::Freeform(m.at(t))))
     }
+    /// Solo il bordo esterno e i buchi, senza i confini fra le zone.
+    pub fn rim(&self, t: f64) -> Option<BezPath> { if let Kinds::Pieces(v) = &self.0 { edge(v, t) } else { None } }
     /// Quando i pezzi cambiano numero: strati dal basso in alto, forma e colore.
     pub fn split(&self, t: f64, ra: Rect, rb: Rect) -> Option<Vec<(BezPath, Option<Paint>)>> {
         let Kinds::Split(s, h) = &self.0 else { return None };
@@ -481,6 +486,8 @@ impl NetMorph {
         // vicino agli estremi le zone hanno ancora, o già, il loro confine netto
         let (v, r, k) = if t < 0.5 { (&h.a, ra, 1. - t / MELT) } else { (&h.b, rb, 1. - (1. - t) / MELT) };
         if k > 1e-6 {
+            // i due strati insieme devono coprire quanto uno solo: ciò che è trasparente non si raddoppia
+            if let Some(Paint::Freeform(v)) = &mut o[0].1 { for (_, c) in v.iter_mut().filter(|c| c.1.a < 1.) { c.a = c.a * (1. - k as f32) / (1. - c.a * k as f32) } }
             let (whole, to) = (geom::to_poly(&b, false), crate::morph::fit(r, s.blob.frame(t)));
             for (z, _, p) in v {
                 let Some(p) = p else { continue };
@@ -570,6 +577,13 @@ impl NetMorph {
         let _ = sure;
         Some(n)
     }
+}
+pub fn layer(b: &BezPath, evenodd: bool, p: Option<Paint>) -> Layer { Layer::shape(b, evenodd, p) }
+/// Più forme, dal basso in alto, in una rete sola.
+pub fn joined(mut l: Vec<Layer>) -> Option<Network> {
+    // l'unione tiene il colore del primo strato: qui si vede quello che sta sopra
+    l.reverse();
+    netops::overlay(&l, &Rule::Union)
 }
 /// Una forma qualsiasi come rete di una o più zone, nelle coordinate della metamorfosi.
 pub fn as_net(doc: &Doc, n: &Node, path: &BezPath, style: &Style) -> Option<Network> {

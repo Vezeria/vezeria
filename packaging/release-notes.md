@@ -1,42 +1,23 @@
 **This is an alpha.** Keep a copy of your originals: `Ctrl+S` overwrites the open file.
 
-## New in 0.1.7
+## New in 0.1.8
 
-**PDF and .ai files open** as objects you can edit, from *File > Open*, *Place* or by dropping them on the window:
+**Morph works on groups.** Group two stars, select the group and another shape, and morph them: the group is treated as a shared-edge network, with one region for each color. It works for *in-between steps* and for *one in-between shape*. Groups with images, charts or clips are not supported, and a message says so.
 
-- **Paths, strokes, gradients, patterns, clips, images, opacity and blend modes** become their Vezeria equivalents. CMYK and spot colors keep their values.
-- **Illustrator layers** stay layers. In a PDF with more pages you choose which ones to open, and each becomes an artboard.
-- **Text stays editable** when its font is installed. Otherwise it becomes outlines, and a message names the missing fonts.
-- **Your file is not touched:** saving creates an SVG.
+**Morph: one in-between shape, fixed:**
 
-**Shape builder, rewritten.** It has two modes:
+- The shape stays in place while you move the slider. With some gradients and networks it slid to one side.
+- The slider no longer runs to 0% or 100% by itself while you hold it, and it always starts at 50%.
+- When only one of the two objects has an outline, it no longer appears around the inner regions of the other.
+- Semi-transparent regions keep the right opacity near the ends.
 
-- **Remove lines:** click a piece of line, or drag across several. Each one disappears from one crossing to the next, and red shows what goes. Made for logos built from circles.
-- **Merge regions:** drag across closed regions to make them one shape; `Alt` deletes them.
+**CMYK documents, more faithful colors:** a color chosen in HSB, RGB or HEX is converted to the closest printable one. Before, it came out darker, and a bright light blue turned into a deep blue. When the color you point at is too vivid to print, the picker shows the one you will get. Without an ICC profile this also changes the CMYK values of RGB colors in exported PDFs.
 
-Curves stay exact, each drag is one step in the history, and you no longer need to select the shapes first. Before, every use recalculated the shapes and filled them with extra nodes, which could freeze the program.
+**RGB or CMYK at a glance:** each document tab shows its color mode. In Properties, a question mark next to Document colors explains the difference in plain words. In the View menu, the print preview options now have their own heading, with Off as the first choice.
 
-## Also new since 0.1.5
+**Brush, pencil and eraser:** the pointer is now a circle as large as the stroke, at any zoom.
 
-**Color:**
-
-- **HSB picker:** H, S and B as numbers, a larger picker in its own window, recent colors, and a button that copies the HEX code. The edge under the panel can be dragged to make it taller.
-- **Color harmonies and palette generator**, in *Swatches*: eight schemes from the active color, adjustable on a wheel, and random palettes where you can lock the colors to keep. One click adds them to the swatches.
-- **Patterns** have their own tab, between *Swatches* and *Gradient*.
-
-**Eyedropper on images:** clicking a picture now takes the color under the cursor, with the magnifier, even when the picture is selected or locked. Before, nothing happened.
-
-**Pen in perspective:** with the perspective grid on, new points line up with the earlier ones along the directions of the wall or the floor.
-
-**Effects, *Repeat on a grid*:** rows and columns of a shape, with the gap between the copies. *Shift* moves each row or column by a constant step, for diagonals and slanted grids; *Alternate horizontally* or *vertically* moves every other line by half a step, like bricks. One column or one row works too, so this replaces *Repeat in a line*; documents that use it still open and stay editable.
-
-Procedural graphs, *Document object* node:
-
-- **Groups and networks** can be repeated too. They were missing from the list.
-- **Copies look like the object:** they keep its colors, strokes, rotation and size. Before, only its outline was used, filled with the color of the graph, so a line gave nothing visible. *Color sequence* still recolors them.
-- **The panel tells you** when no object is chosen yet.
-
-Graphs made in 0.1.5 or earlier with a document object may change color: the copies now take the one of the object.
+**Right column:** the scroll bar has its own space and no longer covers colors and buttons.
 
 Coming from 0.1.0? Download it by hand this time: that version cannot update itself.
 

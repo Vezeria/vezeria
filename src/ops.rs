@@ -260,12 +260,25 @@ pub fn trim(d: &mut Doc, sel: &[Id]) -> Result<Vec<Id>, String> {
     out.reverse();
     put_pieces(d, &ids, out)
 }
+/// Ciò che serve per passare da un oggetto all'altro. Muovendo il cursore gli oggetti non cambiano: il calcolo si fa una volta sola.
+fn between(d: &Doc, a: &Node, b: &Node) -> Option<std::rc::Rc<crate::morph::Between>> {
+    use std::{cell::RefCell, rc::Rc};
+    type Last = (Node, Node, Rc<crate::morph::Between>);
+    thread_local!(static LAST: RefCell<Option<Last>> = const { RefCell::new(None) });
+    if let Some(m) = LAST.with_borrow(|l| l.as_ref().filter(|l| l.0 == *a && l.1 == *b).map(|l| l.2.clone())) { return Some(m) }
+    let m = Rc::new(crate::morph::Between::new(d, a, b)?);
+    // un grafo o una copia dipendono anche da altri oggetti
+    fn alone(n: &Node) -> bool { !matches!(n.kind, Kind::Graph(_) | Kind::Clone(_) | Kind::Text(_)) && n.children().is_none_or(|c| c.iter().all(|c| alone(c))) }
+    if alone(a) && alone(b) { LAST.set(Some((a.clone(), b.clone(), m.clone()))) }
+    Some(m)
+}
 /// Una sola forma fra due: con 0 è quella più a sinistra (o più in alto, se stanno una sopra l'altra), con 1 l'altra.
 pub fn halfway(d: &mut Doc, sel: &[Id], t: f64) -> Result<Vec<Id>, String> {
     let ids: Vec<Id> = shapes(d, sel).into_iter().filter(|i| d.node(*i).is_some_and(|n| crate::morph::outline(d, n).is_some())).collect();
     let [a, b] = ids[..] else { return Err(tr("ui.a_blend_needs_two_different_shapes").into()) };
     let world = |i| { let (n, p) = d.find(i).unwrap(); Node { xf: p * n.xf, ..(**n).clone() } };
-    let m = crate::morph::Between::new(d, &world(a), &world(b)).ok_or(tr("ui.the_operation_failed"))?;
+    let (x, y) = (world(a), world(b));
+    let m = between(d, &x, &y).ok_or(tr(if [&x, &y].iter().any(|n| n.children().is_some()) { "ui.morph_group" } else { "ui.the_operation_failed" }))?;
     let c = |i| world_bounds(d, i).map_or(Point::ZERO, |r| r.center());
     let v = c(b) - c(a);
     let back = if v.x.abs() >= v.y.abs() { v.x < 0. } else { v.y < 0. };
@@ -703,6 +716,11 @@ pub fn blend(d: &mut Doc, a: Id, b: Id, steps: u32) -> Option<Id> {
     let ids = tops(d, &[a, b]);
     if ids.len() != 2 {
         return None;
+    }
+    // un gruppo diventa una rete: è quella che si trasforma, e che si ritrova separando la fusione
+    for id in &ids {
+        let n = d.node(*id)?;
+        if n.children().is_some() { let mut w = crate::morph::whole(d, n)?; w.id = *id; d.edit(*id, |n| *n = w); }
     }
     replace(d, &ids, |v| Some(Node::new(tr("ui.blend"), Kind::Blend { a: v[0].clone(), b: v[1].clone(), steps, ease: 1. }, vec![])))
 }
